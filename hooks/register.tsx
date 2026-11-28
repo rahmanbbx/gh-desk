@@ -1,0 +1,1309 @@
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { GhCommit, GhFile, GhJob, GhPull, GhRepoInfo, GhRun, GhStep, SectionView } from '../types'
+
+const NAME = 'gh-desk'
+const PANE = 'github'
+const TITLE = 'GitHub'
+const RUNS = { plugin: 'gh-desk', key: 'runs' } as const
+const CLOCK = { plugin: 'gh-desk', key: 'clock' } as const
+const WATCHING = { plugin: 'gh-desk', key: 'watching' } as const
+const OPEN = { plugin: 'gh-desk', key: 'open' } as const
+const OPEN_COMMITS = { plugin: 'gh-desk', key: 'openCommits' } as const
+const SECTIONS = { plugin: 'gh-desk', key: 'sections' } as const
+const SINCE = { plugin: 'gh-desk', key: 'since' } as const
+// Commits a block lists before "Ещё N коммита".
+const SHOW_COMMITS = 2
+
+// Block colours, as Helper Desk's cards; red and green stay for failure and success.
+const HUES = ['#9333ea', '#0d9488', '#2563eb', '#ea580c', '#db2777', '#eab308']
+
+// A repository keeps its colour across sessions: picked from its name, the next free one
+// when two repositories on screen would share it.
+function huesFor(repos: string[]) {
+  const out = new Map<string, string>()
+  const used = new Set<number>()
+  // By name, not by screen order: a block moving up must not swap colours.
+  for (const repo of [...repos].sort()) {
+    let h = 0
+    for (const ch of repo) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+    let i = h % HUES.length
+    for (let k = 0; k < HUES.length && used.has(i); k += 1) i = (i + 1) % HUES.length
+    used.add(i)
+    out.set(repo, HUES[i]!)
+  }
+  return out
+}
+const PROBLEM = { plugin: 'gh-desk', key: 'problem' } as const
+const REPOS = { plugin: 'gh-desk', key: 'repos' } as const
+const KNOWN = { plugin: 'gh-desk', key: 'known' } as const
+
+const API = 'https://api.github.com'
+const POLL_MS = 5000
+const TICK_MS = 1000
+// How long a watch waits for a run to show up after a push or a dispatch.
+const GRACE_MS = 150_000
+// A run created a little before the push still counts (clock drift, a quick dispatch).
+const SLACK_MS = 20_000
+// The band keeps a finished run this long.
+const BAND_HOLD_MS = 60_000
+const KEEP_RUNS_PER_REPO = 6
+// Commits and PRs: refreshed this often while the mod follows a repository.
+const INFO_MS = 60_000
+const KEEP_COMMITS = 5
+const KEEP_PULLS = 5
+
+const GOOD = 'green'
+const BAD = 'red'
+const LIVE = 'blue'
+
+// found: a run of this watch has shown up, so the pane stops saying "жду запуск".
+type Watch = { since: number; until: number; found?: boolean }
+
+let home = ''
+let token: string | null = null
+let runs: GhRun[] = []
+let watches = new Map<string, Watch>()
+let poller: { cancel: () => void } | null = null
+let ticker: { cancel: () => void } | null = null
+let polling = false
+
+// "s:<session id>" in $.store: { since, known, at } of one chat.
+let sessionKey = ''
+// When this chat began (epoch ms): commits and runs from before it are not shown.
+let sessionSince = 0
+// A chat's entry is dropped this long after its last write.
+const STORE_TTL_MS = 3 * 24 * 3600 * 1000
+
+// /clear or a resume goes on under a new session id without session.start: start over,
+// so the pane never shows another chat's repositories.
+async function sessionChanged($: EngineInterface): Promise<boolean> {
+  const id = await $.session.id().catch(() => '')
+  if (!id || !sessionKey || `s:${id}` === sessionKey) return false
+  sessionKey = `s:${id}`
+  sessionSince = await $.clock.now()
+  known = []
+  runs = []
+  watches.clear()
+  seen.clear()
+  pendingRefresh.clear()
+  await $.state.set(SINCE, sessionSince)
+  await $.state.set(REPOS, [])
+  await saveKnown($)
+  await publish($)
+  syncInfoTimer($)
+  return true
+}
+
+async function saveKnown($: EngineInterface) {
+  await $.state.set(KNOWN, known)
+  if (!sessionKey) return
+  const at = await $.clock.now()
+  await $.store.set(sessionKey, { since: sessionSince, known, at }).catch(err => log($, `store: ${String(err)}`))
+}
+
+async function pruneStore($: EngineInterface, now: number) {
+  try {
+    // 0.4.4 kept one list for every chat: gone.
+    await $.store.delete('known')
+    for (const key of await $.store.keys()) {
+      if (!key.startsWith('s:') || key === sessionKey) continue
+      const v = (await $.store.get(key)) as { at?: number } | undefined
+      if (!v || typeof v.at !== 'number' || now - v.at > STORE_TTL_MS) await $.store.delete(key)
+    }
+  } catch (err) {
+    await log($, `prune: ${String(err)}`)
+  }
+}
+
+function openPane($: EngineInterface) {
+  void $.ui.open({ id: PANE, title: TITLE }).catch(err => log($, `open: ${String(err)}`))
+}
+// Repositories whose commits and PRs the pane shows, newest first.
+let known: string[] = []
+let infoTimer: { cancel: () => void } | null = null
+let refreshing = false
+
+const homeOf = (root: string) => {
+  const p = root.replace(/\\/g, '/')
+  const m = /^([A-Za-z]:\/Users\/[^/]+|\/Users\/[^/]+|\/home\/[^/]+)/.exec(p)
+  return m ? m[1]! : (p.split('/.claude/')[0] ?? '')
+}
+
+async function log($: EngineInterface, line: string) {
+  try {
+    const path = `${home}/.claude/mods-logs/${NAME}.log`
+    let old = ''
+    if (await $.fs.exists(path).catch(() => false)) old = String(await $.fs.read(path))
+    // Keep the log short: the last ~200 lines.
+    const kept = old.split('\n').slice(-200).join('\n')
+    await $.fs.write(path, `${kept}${kept && !kept.endsWith('\n') ? '\n' : ''}${new Date().toISOString()} ${redact(line)}\n`)
+  } catch {
+    // Logging must never break the session.
+  }
+}
+
+// The token: GITHUB_TOKEN or GH_TOKEN, else the github MCP server's Authorization header in
+// ~/.claude.json. It is read into memory only and never written anywhere.
+async function readToken($: EngineInterface): Promise<string | null> {
+  if (token) return token
+  // A token in the environment wins: GITHUB_TOKEN or GH_TOKEN, as gh reads them.
+  const fromEnv =
+    (await $.env.get('GITHUB_TOKEN').catch(() => undefined))?.trim() ||
+    (await $.env.get('GH_TOKEN').catch(() => undefined))?.trim()
+  if (fromEnv) {
+    token = fromEnv
+    return token
+  }
+  try {
+    const text = String(await $.fs.read(`${home}/.claude.json`))
+    let auth = ''
+    try {
+      auth = String(JSON.parse(text)?.mcpServers?.github?.headers?.Authorization ?? '')
+    } catch {
+      // Not JSON right now (being rewritten): fall back to a search below.
+    }
+    const m = /github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}/.exec(auth || text)
+    token = m ? m[0] : null
+  } catch {
+    token = null
+  }
+  return token
+}
+
+// Never let a token or an auth header reach the log.
+const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[скрыто]')
+
+type GhResult = { status: number; data: any | null }
+
+// Until this clock time GitHub's rate limit is spent: no requests, one problem line.
+let rateUntil = 0
+const FETCH_TIMEOUT_MS = 20_000
+
+// One GitHub GET: its status with the data, never a throw. The status travels with the
+// answer (no shared variable): poll and refresh run at once and would mix them up.
+// quiet: a 403 or 404 here (no access to checks, a PR gone) is not worth a red line.
+async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhResult> {
+  const t = await readToken($)
+  if (!t) {
+    await setProblem($, 'Нет токена GitHub: задайте GITHUB_TOKEN или подключите MCP-сервер github с токеном')
+    return { status: 0, data: null }
+  }
+  const now = await $.clock.now()
+  if (now < rateUntil) return { status: 429, data: null }
+  let res: Awaited<ReturnType<EngineInterface['http']['fetch']>> | null
+  try {
+    // A hung request must not freeze polling for good.
+    res = await Promise.race([
+      $.http.fetch(`${API}${path}`, {
+        headers: {
+          Authorization: `Bearer ${t}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'gh-desk-mod',
+        },
+      }),
+      $.clock.sleep(FETCH_TIMEOUT_MS).then(() => null),
+    ])
+  } catch (err) {
+    await log($, `GET ${path}: ${redact(String(err))}`)
+    return { status: 0, data: null }
+  }
+  if (!res) {
+    await log($, `GET ${path}: timeout`)
+    return { status: 0, data: null }
+  }
+  const status = res.status
+  if (status === 401) {
+    token = null
+    await setProblem($, 'GitHub отклонил токен (401)')
+    return { status, data: null }
+  }
+  if (status === 429 || (status === 403 && res.headers['x-ratelimit-remaining'] === '0')) {
+    const reset = Number(res.headers['x-ratelimit-reset'] ?? 0) * 1000
+    const retry = Number(res.headers['retry-after'] ?? 0) * 1000
+    rateUntil = Math.max(reset, now + (retry || 60_000))
+    const at = new Date(rateUntil)
+    await setProblem($, `GitHub ограничил число запросов, продолжу в ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`)
+    return { status: 429, data: null }
+  }
+  if (!res.ok) {
+    await log($, `GET ${path}: ${status}`)
+    if (status === 404 && !quiet) await setProblem($, `Нет доступа к ${path.split('/').slice(2, 4).join('/')} (404)`)
+    return { status, data: null }
+  }
+  let data: any
+  try {
+    data = JSON.parse(res.text)
+  } catch {
+    await log($, `GET ${path}: not JSON`)
+    return { status: 0, data: null }
+  }
+  if (!quiet) await setProblem($, null)
+  return { status, data }
+}
+
+async function gh($: EngineInterface, path: string, quiet = false): Promise<any | null> {
+  return (await ghr($, path, quiet)).data
+}
+
+// --- Commits and pull requests -------------------------------------------------------
+
+const commitDetails = new Map<string, { files: number; additions: number; deletions: number; names: string[]; fileList: GhFile[] }>()
+// Files a card lists before "Ещё N файлов"; GitHub sends up to 300, the pane keeps 50.
+const SHOW_FILES = 3
+const KEEP_FILES = 50
+const pullFiles = new Map<string, number>()
+const pullsForbidden = new Set<string>()
+const pullChecks = new Map<string, GhPull['checks']>()
+const defaultBranch = new Map<string, string>()
+
+async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | null> {
+  let branch = defaultBranch.get(repo)
+  if (!branch) {
+    const { status, data: info } = await ghr($, `/repos/${repo}`, true)
+    if (!info) {
+      // No such repository for this token (a misheard name): stop following it.
+      if (status === 404) await forget($, repo)
+      return null
+    }
+    branch = String(info.default_branch ?? 'main')
+    defaultBranch.set(repo, branch)
+  }
+  const list = await gh($, `/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=${KEEP_COMMITS}`)
+  const commits: GhCommit[] = []
+  // Only commits made since this chat began: what the person is doing now.
+  const fresh = (Array.isArray(list) ? list : []).filter(
+    c => (ms(c.commit?.committer?.date) || ms(c.commit?.author?.date)) >= sessionSince - SLACK_MS,
+  )
+  for (const c of fresh) {
+    const sha = String(c.sha ?? '')
+    let d = commitDetails.get(sha)
+    if (!d) {
+      const full = await gh($, `/repos/${repo}/commits/${sha}`, true)
+      if (full) {
+        const files: any[] = Array.isArray(full.files) ? full.files : []
+        d = {
+          files: files.length,
+          additions: Number(full.stats?.additions ?? 0),
+          deletions: Number(full.stats?.deletions ?? 0),
+          names: files.slice(0, 4).map(f => String(f.filename ?? '')),
+          fileList: files.slice(0, KEEP_FILES).map(f => ({
+            name: String(f.filename ?? ''),
+            status: String(f.status ?? 'modified'),
+            additions: Number(f.additions ?? 0),
+            deletions: Number(f.deletions ?? 0),
+          })),
+        }
+        commitDetails.set(sha, d)
+      }
+    }
+    commits.push({
+      sha: sha.slice(0, 7),
+      title: String(c.commit?.message ?? '').split('\n')[0]!,
+      author: String(c.commit?.author?.name ?? c.author?.login ?? ''),
+      at: ms(c.commit?.author?.date) || ms(c.commit?.committer?.date),
+      url: String(c.html_url ?? ''),
+      files: d?.files ?? -1,
+      additions: d?.additions ?? 0,
+      deletions: d?.deletions ?? 0,
+      names: d?.names ?? [],
+      fileList: d?.fileList ?? [],
+    })
+  }
+  // A 403 here means the token lacks Pull requests: read; ask again only after a reload.
+  const pr = pullsForbidden.has(repo) ? { status: 403, data: null } : await ghr($, `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${KEEP_PULLS}`, true)
+  if (pr.status === 403) pullsForbidden.add(repo)
+  const pullsRaw = pr.data
+  const pulls: GhPull[] = []
+  // This chat only: PRs opened or updated since it began.
+  const freshPulls = (Array.isArray(pullsRaw) ? pullsRaw : []).filter(p => ms(p.updated_at) >= sessionSince - SLACK_MS)
+  for (const p of freshPulls) {
+    const number = Number(p.number)
+    const headSha = String(p.head?.sha ?? '')
+    const key = `${repo}#${number}@${headSha}`
+    let files = pullFiles.get(key)
+    if (files === undefined) {
+      const full = await gh($, `/repos/${repo}/pulls/${number}`, true)
+      if (full) {
+        files = Number(full.changed_files ?? 0)
+        pullFiles.set(key, files)
+      }
+    }
+    // Actions runs of the PR's head commit: the token may read Actions but not Checks.
+    // A settled result for a head commit does not change: asked once.
+    let checks: GhPull['checks'] = pullChecks.get(key) ?? 'none'
+    if (!pullChecks.has(key) && headSha) {
+      const ar = await gh($, `/repos/${repo}/actions/runs?head_sha=${headSha}&per_page=20`, true)
+      const items: any[] = Array.isArray(ar?.workflow_runs) ? ar.workflow_runs : []
+      if (items.length) {
+        if (items.some(x => x.status !== 'completed')) checks = 'running'
+        else if (items.some(x => ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(String(x.conclusion)))) checks = 'fail'
+        else checks = 'ok'
+      }
+      if (ar && checks !== 'running') pullChecks.set(key, checks)
+    }
+    pulls.push({
+      number,
+      title: String(p.title ?? ''),
+      head: String(p.head?.ref ?? ''),
+      base: String(p.base?.ref ?? ''),
+      at: ms(p.created_at),
+      url: String(p.html_url ?? ''),
+      files: files ?? -1,
+      checks,
+    })
+  }
+  return { repo, branch, commits, pulls, pullsDenied: pr.status === 403, fetchedAt: await $.clock.now() }
+}
+
+// Repositories asked for while a refresh runs: done right after it, not dropped.
+const pendingRefresh = new Set<string>()
+
+async function refreshRepos($: EngineInterface, only?: string) {
+  for (const repo of only ? [only] : known) pendingRefresh.add(repo)
+  if (refreshing) return
+  refreshing = true
+  try {
+    if (await sessionChanged($)) return
+    while (pendingRefresh.size) {
+      const repo = [...pendingRefresh][0]!
+      pendingRefresh.delete(repo)
+      if (!known.includes(repo)) continue
+      const info = await loadRepo($, repo).catch(err => {
+        void log($, `repo ${repo}: ${String(err)}`)
+        return null
+      })
+      // "Скрыть" while GitHub answered: do not bring the block back.
+      if (!info || !known.includes(repo)) continue
+      const { value: cur = [] } = await $.state.get(REPOS)
+      const next = [info, ...cur.filter(r => r.repo !== repo && known.includes(r.repo))]
+      next.sort((a, b) => known.indexOf(a.repo) - known.indexOf(b.repo))
+      await $.state.set(REPOS, next)
+      // "3 min ago" counts from this clock, which only ticks while a run is live.
+      await $.state.set(CLOCK, { now: await $.clock.now() })
+    }
+  } finally {
+    refreshing = false
+  }
+}
+
+// Newest first, at most KEEP_RUNS_PER_REPO a repository.
+function trimRuns() {
+  const count = new Map<string, number>()
+  runs = runs
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .filter(r => {
+      const n = (count.get(r.repo) ?? 0) + 1
+      count.set(r.repo, n)
+      return n <= KEEP_RUNS_PER_REPO || isLive(r.status)
+    })
+}
+
+function syncInfoTimer($: EngineInterface) {
+  if (known.length) {
+    infoTimer ??= $.clock.every(INFO_MS, () => {
+      void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
+    })
+  } else {
+    infoTimer?.cancel()
+    infoTimer = null
+  }
+}
+
+async function follow($: EngineInterface, repo: string) {
+  if (!known.includes(repo)) {
+    known = [repo, ...known]
+    await saveKnown($)
+  }
+  syncInfoTimer($)
+  void refreshRepos($, repo).catch(err => log($, `refresh: ${String(err)}`))
+}
+
+function ago(now: number, at: number) {
+  const s = Math.max(0, Math.round((now - at) / 1000))
+  if (s < 60) return 'только что'
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m} мин назад`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h} ч назад`
+  const d = Math.floor(h / 24)
+  return d === 1 ? 'вчера' : `${d} дн назад`
+}
+
+// Russian plural: 1 файл, 2 файла, 5 файлов, 21 файл.
+function plural(n: number, one: string, few: string, many: string) {
+  const a = n % 10
+  const b = n % 100
+  if (a === 1 && b !== 11) return `${n} ${one}`
+  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return `${n} ${few}`
+  return `${n} ${many}`
+}
+
+const filesWord = (n: number) => plural(n, 'файл', 'файла', 'файлов')
+
+async function setProblem($: EngineInterface, text: string | null) {
+  const { value } = await $.state.get(PROBLEM)
+  if ((value ?? null) !== text) await $.state.set(PROBLEM, text)
+}
+
+const ms = (s: unknown) => (typeof s === 'string' ? Date.parse(s) || 0 : 0)
+const isLive = (status: string) => status !== 'completed'
+
+const stepOf = (s: any): GhStep => ({
+  name: String(s.name ?? ''),
+  status: String(s.status ?? ''),
+  conclusion: s.conclusion ?? null,
+  startedAt: ms(s.started_at),
+  endedAt: ms(s.completed_at),
+})
+
+const jobOf = (j: any): GhJob => ({
+  id: Number(j.id),
+  name: String(j.name ?? ''),
+  status: String(j.status ?? ''),
+  conclusion: j.conclusion ?? null,
+  startedAt: ms(j.started_at),
+  endedAt: ms(j.completed_at),
+  steps: Array.isArray(j.steps) ? j.steps.map(stepOf) : [],
+})
+
+const runOf = (r: any, repo: string, old?: GhRun): GhRun => ({
+  id: Number(r.id),
+  repo,
+  name: String(r.name ?? r.display_title ?? 'workflow'),
+  event: String(r.event ?? ''),
+  branch: String(r.head_branch ?? ''),
+  sha: String(r.head_sha ?? '').slice(0, 7),
+  title: String(r.display_title ?? r.head_commit?.message ?? '').split('\n')[0]!,
+  status: String(r.status ?? ''),
+  conclusion: r.conclusion ?? null,
+  url: String(r.html_url ?? ''),
+  startedAt: ms(r.run_started_at) || ms(r.created_at),
+  endedAt: r.status === 'completed' ? ms(r.updated_at) : 0,
+  jobs: old?.jobs ?? [],
+})
+
+async function publish($: EngineInterface) {
+  await $.state.set(RUNS, runs)
+  // Only repositories still waiting for their first run: the pane and band say "жду запуск" for these.
+  await $.state.set(WATCHING, [...watches].filter(([, w]) => !w.found).map(([repo]) => repo))
+  await $.state.set(CLOCK, { now: await $.clock.now() })
+  syncTimers($)
+}
+
+function anyLive() {
+  return runs.some(r => isLive(r.status))
+}
+
+function syncTimers($: EngineInterface) {
+  if (watches.size || anyLive()) {
+    poller ??= $.clock.every(POLL_MS, () => {
+      void poll($).catch(err => log($, `poll: ${String(err)}`))
+    })
+    ticker ??= $.clock.every(TICK_MS, async () => {
+      await $.state.set(CLOCK, { now: await $.clock.now() }).catch(() => undefined)
+    })
+  } else {
+    poller?.cancel()
+    ticker?.cancel()
+    poller = null
+    ticker = null
+  }
+}
+
+function finishText(r: GhRun) {
+  const time = clockTime(r.endedAt - r.startedAt)
+  const who = `${short(r.repo)} · ${r.name}`
+  if (r.conclusion === 'success') return `✓ ${who}: готово за ${time}`
+  if (r.conclusion === 'cancelled') return `■ ${who}: отменён`
+  const failed = r.jobs.flatMap(j => j.steps).find(s => s.conclusion === 'failure')
+  return `✗ ${who}: ошибка${failed ? ` на шаге «${failed.name}»` : ''}`
+}
+
+async function poll($: EngineInterface) {
+  if (polling) return
+  polling = true
+  try {
+    if (await sessionChanged($)) return
+    const repos = new Set([...watches.keys(), ...runs.filter(r => isLive(r.status)).map(r => r.repo)])
+    for (const repo of repos) {
+      try {
+        await pollRepo($, repo)
+      } catch (err) {
+        // One repository's trouble must not stall the others.
+        await log($, `poll ${repo}: ${String(err)}`)
+      }
+    }
+    trimRuns()
+    await publish($)
+  } finally {
+    polling = false
+  }
+}
+
+async function pollRepo($: EngineInterface, repo: string) {
+  const now = await $.clock.now()
+  const { status, data } = await ghr($, `/repos/${repo}/actions/runs?per_page=10`, true)
+  if (!data) {
+    if (status === 404) {
+      await forget($, repo)
+      try {
+        $.ui.toast(`Репозиторий ${repo} не найден на GitHub (или у токена нет к нему доступа)`)
+      } catch {
+        // The toast is only a hint.
+      }
+    }
+    return
+  }
+  const list: any[] = Array.isArray(data.workflow_runs) ? data.workflow_runs : []
+  const listed = new Set<number>()
+  for (const r of list) {
+    const id = Number(r.id)
+    listed.add(id)
+    // "Скрыть" while this poll waited on GitHub: leave the repository alone.
+    const w = watches.get(repo)
+    if (!w && !runs.some(x => x.repo === repo && isLive(x.status))) return
+    const old = runs.find(x => x.id === id)
+    // A re-run keeps its id and created_at and gets a new run_started_at.
+    const started = Math.max(ms(r.created_at), ms(r.run_started_at))
+    const isRerun = old !== undefined && !isLive(old.status) && r.status !== 'completed' && started > old.startedAt
+    const isNew = !old && !seen.has(id) && w !== undefined && started >= w.since - SLACK_MS
+    if (!old && !isNew) continue
+    if (old && !isLive(old.status) && !isRerun) continue
+    const wasLive = old && !isRerun ? isLive(old.status) : true
+    const run = runOf(r, repo, isRerun ? undefined : old)
+    await updateJobs($, run)
+    seen.add(id)
+    if (old) runs = runs.map(x => (x.id === id ? run : x))
+    else runs = [run, ...runs]
+    if (!old || isRerun) {
+      await log($, `run ${repo} ${run.name} #${id}${isRerun ? ' (re-run)' : ''}`)
+      if (w) w.found = true
+      // A new run showed up: show it, as Helper Desk shows a new subagent.
+      openPane($)
+    }
+    if (wasLive && !isLive(run.status)) finished($, run, now)
+    // A run of this repo is live: keep the watch open past its grace time.
+    if (w && isLive(run.status)) w.until = Math.max(w.until, now + POLL_MS * 3)
+  }
+  // Live runs pushed out of the latest ten (or deleted): ask for each by id.
+  for (const old of runs.filter(x => x.repo === repo && isLive(x.status) && !listed.has(x.id))) {
+    const one = await ghr($, `/repos/${repo}/actions/runs/${old.id}`, true)
+    if (one.status === 404) {
+      runs = runs.filter(x => x.id !== old.id)
+      continue
+    }
+    if (!one.data) continue
+    const run = runOf(one.data, repo, old)
+    await updateJobs($, run)
+    runs = runs.map(x => (x.id === old.id ? run : x))
+    if (!isLive(run.status)) finished($, run, now)
+  }
+  const w = watches.get(repo)
+  if (w && now > w.until && !runs.some(x => x.repo === repo && isLive(x.status))) watches.delete(repo)
+}
+
+async function updateJobs($: EngineInterface, run: GhRun) {
+  const jobs = await gh($, `/repos/${run.repo}/actions/runs/${run.id}/jobs?per_page=50`, true)
+  if (jobs && Array.isArray(jobs.jobs)) run.jobs = jobs.jobs.map(jobOf)
+}
+
+function finished($: EngineInterface, run: GhRun, now: number) {
+  if (!run.endedAt) run.endedAt = now
+  try {
+    $.ui.toast(finishText(run))
+  } catch {
+    // The toast is only a hint.
+  }
+  // A finished run often means new commits or a PR's checks changed.
+  void refreshRepos($, run.repo).catch(err => log($, `refresh: ${String(err)}`))
+}
+
+// Run ids this chat has shown: one trimmed off the list is not taken for a new run.
+const seen = new Set<number>()
+
+// Shapes saved by older versions may lack a field: draw them with it filled in.
+const normRuns = (list: GhRun[]) => list.map(r => ({ ...r, jobs: (r.jobs ?? []).map(j => ({ ...j, steps: j.steps ?? [] })) }))
+const normInfos = (list: GhRepoInfo[]) =>
+  list.map(i => ({
+    ...i,
+    commits: (i.commits ?? []).map(c => ({ ...c, names: c.names ?? [], fileList: c.fileList ?? [] })),
+    pulls: i.pulls ?? [],
+    pullsDenied: i.pullsDenied ?? false,
+  }))
+
+// What session.start brings back after /reload-plugins: this chat's runs, repositories and
+// start time. Shapes saved by older versions are filled in, so a render never meets a hole.
+async function restore($: EngineInterface) {
+  const { value: saved = [] } = await $.state.get(RUNS)
+  runs = saved.map(r => ({ ...r, jobs: (r.jobs ?? []).map(j => ({ ...j, steps: j.steps ?? [] })) }))
+  // This chat only: its repositories and its start time live in $.store under its own
+  // session id, so they outlive /reload-plugins but never show up in another chat.
+  sessionKey = `s:${await $.session.id().catch(() => 'none')}`
+  const now = await $.clock.now()
+  const raw = (await $.store.get(sessionKey).catch(() => undefined)) as { since?: number; known?: unknown } | undefined
+  sessionSince = typeof raw?.since === 'number' ? raw.since : now
+  await $.state.set(SINCE, sessionSince)
+  const storedKnown = Array.isArray(raw?.known) ? raw.known.filter((x): x is string => typeof x === 'string') : []
+  const { value: savedKnown = [] } = await $.state.get(KNOWN)
+  known = [...new Set([...savedKnown, ...storedKnown])]
+  // Runs from before this chat (0.4.2 loaded a repository's history): drop them.
+  runs = runs.filter(r => known.includes(r.repo) && (r.startedAt >= sessionSince - SLACK_MS || isLive(r.status)))
+  runs.forEach(r => seen.add(r.id))
+  const { value: infos = [] } = await $.state.get(REPOS)
+  await $.state.set(
+    REPOS,
+    infos
+      .filter(i => known.includes(i.repo))
+      .map(i => ({ ...i, commits: (i.commits ?? []).map(c => ({ ...c, names: c.names ?? [], fileList: c.fileList ?? [] })), pulls: i.pulls ?? [], pullsDenied: i.pullsDenied ?? false })),
+  )
+  await saveKnown($)
+  await pruneStore($, now)
+  // A problem from before a reload may be fixed; the next request says again.
+  await setProblem($, null)
+  syncInfoTimer($)
+  if (known.length) void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
+}
+
+let login: string | null = null
+
+// "app", "someone/app" (a misheard owner), a URL: the repository GitHub knows,
+// trying the token owner's account when the given owner has no such repository.
+async function resolveRepo($: EngineInterface, input: string): Promise<string | null> {
+  const text = input.trim().replace(/\.git$/, '')
+  const named = REPO_RE.test(text) ? text : repoInText(text)
+  const name = named ? named.split('/')[1]! : /^[\w.-]+$/.test(text) ? text : null
+  if (!name) return null
+  if (named) {
+    const hit = await gh($, `/repos/${named}`, true)
+    if (hit?.full_name) return String(hit.full_name)
+  }
+  if (!login) {
+    const me = await gh($, '/user', true)
+    login = me?.login ? String(me.login) : null
+  }
+  if (!login) return null
+  const mine = await gh($, `/repos/${login}/${name}`, true)
+  return mine?.full_name ? String(mine.full_name) : null
+}
+
+async function forget($: EngineInterface, repo: string) {
+  known = known.filter(r => r !== repo)
+  watches.delete(repo)
+  runs = runs.filter(r => r.repo !== repo)
+  await saveKnown($)
+  const { value: cur = [] } = await $.state.get(REPOS)
+  await $.state.set(REPOS, cur.filter(r => r.repo !== repo))
+  await publish($)
+  syncInfoTimer($)
+}
+
+async function watch($: EngineInterface, given: string, why: string) {
+  await sessionChanged($)
+  // "Owner/App" from a remote and "owner/app" from GitHub: one block.
+  const repo = known.find(k => k.toLowerCase() === given.toLowerCase()) ?? given
+  const now = await $.clock.now()
+  const w = watches.get(repo)
+  watches.set(repo, { since: w ? Math.min(w.since, now) : now, until: now + GRACE_MS })
+  await log($, `watch ${repo} (${why})`)
+  await follow($, repo)
+  // Like Helper Desk: every push or workflow start brings the pane up, even after it was closed.
+  openPane($)
+  await publish($)
+  // A first look in a few seconds: GitHub needs a moment to create the run.
+  $.clock.after(3000, () => {
+    void poll($).catch(err => log($, `poll: ${String(err)}`))
+  })
+}
+
+// --- Reading a command -------------------------------------------------------------
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/
+
+const unquote = (s: string) => s.replace(/^["']|["']$/g, '')
+
+// Git Bash spells C:\x as /c/x (and /cygdrive/c/x); ~ is the home folder.
+const winPath = (p: string) =>
+  unquote(p)
+    .replace(/^~(?=[\\/]|$)/, home)
+    .replace(/^\/(?:cygdrive\/)?([a-zA-Z])(?=\/|$)/, (_, d: string) => `${d.toUpperCase()}:`)
+
+function repoInText(text: string): string | null {
+  // The API form first: api.github.com/repos/owner/name would read as owner "repos".
+  const m =
+    /\/repos\/([\w.-]+\/[\w.-]+?)\/(?:actions|dispatches)/.exec(text) ??
+    /(?:^|\s)(?:-R|--repo)[\s=]+["']?([\w.-]+\/[\w.-]+)/.exec(text) ??
+    /(?<!api\.)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?(?=[/\s"'`]|$)/.exec(text)
+  return m ? m[1]! : null
+}
+
+// The command with every quoted span turned into Q's of the same length: "git push"
+// inside a message or an echo is not a push, and a quoted path stays one token whose
+// place still matches the original text.
+const masked = (cmd: string) => cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, q => 'Q'.repeat(q.length))
+
+// git at the start of a command (after ; && || | ( or a PowerShell &), then its global
+// options, then push.
+const PUSH_RE =
+  /(?:^|[;&|\n(])\s*(?:&\s*)?(?:\S*[\\/])?git(?:\.exe)?(?:\s+(?:-C\s+\S+|-c\s+\S+|--(?:git-dir|work-tree|namespace)\s+\S+|--\S+))*\s+push\b/
+
+function pushAt(cmd: string): number {
+  const m = PUSH_RE.exec(masked(cmd))
+  return m ? m.index + m[0].length : -1
+}
+
+function isDispatch(cmd: string) {
+  // URLs sit in quotes, so this one reads the command as written.
+  return /\/actions\/workflows\/[^/\s]+\/dispatches|\/actions\/runs\/\d+\/(?:rerun|rerun-failed-jobs)|\/repos\/[\w.-]+\/[\w.-]+\/dispatches|\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b/.test(cmd)
+}
+
+// The folder of the push: the last `git -C <dir>` or `cd <dir>` before it.
+function dirOf(cmd: string, upto: number): string | null {
+  const text = masked(cmd).slice(0, upto < 0 ? cmd.length : upto)
+  const re = /\bgit(?:\.exe)?\s+-C\s+(\S+)|(?:^|[;&|\n(])\s*(?:cd(?:\s+\/d)?|Set-Location|Push-Location|sl|pushd)\s+(?:-Path\s+|-LiteralPath\s+)?([^\s;&|)]+)/gi
+  let last: { start: number; length: number } | null = null
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const g = m[1] ?? m[2]!
+    last = { start: m.index + m[0].length - g.length, length: g.length }
+  }
+  if (!last) return null
+  const raw = cmd.slice(last.start, last.start + last.length)
+  // A variable ($p, $PSScriptRoot) cannot be read from here.
+  if (/^\$/.test(raw)) return null
+  return winPath(raw)
+}
+
+async function repoOfDir($: EngineInterface, dir: string | null): Promise<string | null> {
+  let cwd = dir ?? ''
+  if (!cwd || !/^([A-Za-z]:|\/)/.test(cwd)) {
+    const root = await $.session.root().catch(() => '')
+    cwd = cwd ? `${root}/${cwd}` : root
+  }
+  if (!cwd) return null
+  const out = await $.process.run(['git', '-C', cwd, 'remote', 'get-url', 'origin']).catch(() => null)
+  if (!out || out.exitCode !== 0) return null
+  return repoInText(String(out.stdout).trim())
+}
+
+const short = (repo: string) => repo.split('/')[1] ?? repo
+
+function clockTime(msLeft: number) {
+  const s = Math.max(0, Math.round(msLeft / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = String(s % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
+}
+
+const cut = (s: string, n: number) => {
+  const chars = Array.from(s)
+  return chars.length > n ? `${chars.slice(0, Math.max(1, n - 1)).join('')}…` : s
+}
+
+function markOf(status: string, conclusion: string | null) {
+  if (isLive(status)) return status === 'in_progress' ? '●' : '○'
+  if (conclusion === 'success') return '✓'
+  if (conclusion === 'skipped') return '–'
+  if (conclusion === 'cancelled') return '■'
+  return '✗'
+}
+
+// Inside a repository's block: its own colour for what runs and what went well, red only for failure.
+function tintOf(status: string, conclusion: string | null, hue: string) {
+  if (isLive(status)) return hue
+  if (conclusion === 'skipped' || conclusion === 'cancelled') return undefined
+  return conclusion === 'success' ? hue : BAD
+}
+
+function colorOf(status: string, conclusion: string | null) {
+  if (isLive(status)) return status === 'in_progress' ? LIVE : undefined
+  if (conclusion === 'success') return GOOD
+  if (conclusion === 'skipped' || conclusion === 'cancelled') return undefined
+  return BAD
+}
+
+function stepCount(r: GhRun) {
+  const steps = r.jobs.flatMap(j => j.steps)
+  return { done: steps.filter(s => !isLive(s.status)).length, total: steps.length }
+}
+
+// --- Hooks -------------------------------------------------------------------------
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    home = homeOf($.plugin.root)
+    await $.command
+      .register({
+        name: 'github',
+        description: 'GitHub Desk: live GitHub Actions runs. /github owner/repo starts watching a repository',
+        immediate: true,
+      })
+      .catch(err => log($, `register /github: ${String(err)}`))
+    await $.tool
+      .register({
+        name: 'watch',
+        description:
+          'Show GitHub Actions runs of a repository live in the GitHub pane. Call it right after you start a workflow ' +
+          '(workflow_dispatch, a re-run) by any means other than git push; git push is noticed by itself.',
+        inputSchema: {
+          type: 'object',
+          properties: { repo: { type: 'string', description: 'owner/name, e.g. octocat/hello-world' } },
+          required: ['repo'],
+        },
+        isDeferred: false,
+      })
+      .catch(err => log($, `register watch tool: ${String(err)}`))
+    try {
+      await restore($)
+    } catch (err) {
+      // A half-restored mod still answers; the chat must start either way.
+      await log($, `session.start: ${String(err)}`)
+    }
+    await publish($).catch(() => undefined)
+    return next(e)
+  })
+
+  on('command.run', { command: 'github' }, async ($, e) => {
+    const arg = String((e as { args?: string }).args ?? '').trim()
+    const repo = arg ? await resolveRepo($, arg) : null
+    if (repo) {
+      await setProblem($, null)
+      // Only show the repository: nothing was started, so no "жду запуск".
+      await sessionChanged($)
+      await log($, `show ${repo} (/github)`)
+      await follow($, known.find(k => k.toLowerCase() === repo.toLowerCase()) ?? repo)
+      await publish($)
+    } else void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
+    await $.ui.open({ id: PANE, title: TITLE })
+    if (arg && !repo) return { text: `Не нашёл на GitHub репозиторий «${arg}». Напишите owner/name, например octocat/hello-world.` }
+    return { text: repo ? `Слежу за ${repo}.` : 'Панель GitHub открыта.' }
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const tool = e.tool as string
+    const args = e as unknown as Record<string, unknown>
+
+    if (tool === `mcp__${NAME}__watch`) {
+      const raw = String(args.repo ?? '').trim()
+      const repo = raw ? await resolveRepo($, raw) : null
+      if (!repo) return { result: `GitHub has no repository "${raw}" this token can read. Give it as owner/name.` } as never
+      await watch($, repo, 'tool').catch(err => log($, `watch: ${String(err)}`))
+      return { result: `Watching ${repo}: its runs show in the GitHub pane.` } as never
+    }
+
+    const ran = await next(e)
+    try {
+      if (ran.deny !== undefined) return ran
+      if (tool === 'Bash' || tool === 'PowerShell') {
+        const cmd = String(args.command ?? '')
+        const at = pushAt(cmd)
+        const push = at >= 0
+        // A rejected push or a failed dispatch started nothing on GitHub.
+        if ((push || isDispatch(cmd)) && ran.isError !== true) {
+          const repo = (push ? null : repoInText(cmd)) ?? (await repoOfDir($, dirOf(cmd, at))) ?? repoInText(cmd)
+          if (repo) await watch($, repo, push ? 'git push' : 'dispatch')
+          else await log($, `no repo for a ${push ? 'push' : 'dispatch'} (${cmd.length} chars)`)
+        }
+      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|merge_pull_request)$/.test(tool) && ran.isError !== true) {
+        const owner = String(args.owner ?? '')
+        const name = String(args.repo ?? '')
+        if (owner && name) await watch($, `${owner}/${name}`, tool.replace('mcp__github__', ''))
+      }
+    } catch (err) {
+      await log($, `tool.call: ${String(err)}`)
+    }
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Button, Link, Progress } = $.ui.resolve(e)
+    const { value: rawRuns = [] } = await $.state.get(RUNS)
+    const list = normRuns(rawRuns)
+    const { value: tick = { now: 0 } } = await $.state.get(CLOCK)
+    // The 1 s ticker runs only while a run is live: "3 мин назад" must not freeze after.
+    const clk = { now: Math.max(tick.now, Date.now()) }
+    const { value: watching = [] } = await $.state.get(WATCHING)
+    const { value: open = [] } = await $.state.get(OPEN)
+    const { value: problem = null } = await $.state.get(PROBLEM)
+    const { value: rawInfos = [] } = await $.state.get(REPOS)
+    const infos = normInfos(rawInfos)
+    const { value: openCommits = [] } = await $.state.get(OPEN_COMMITS)
+    const { value: sections = {} } = await $.state.get(SECTIONS)
+    const { value: knownList = [] } = await $.state.get(KNOWN)
+    const { value: since = 0 } = await $.state.get(SINCE)
+    const width = Math.max(30, e.props.bodyColumns)
+    // A block's border and padding take 4 columns, a card inside it 4 more.
+    const bw = width - 4
+    const cw = bw - 4
+
+    // One block per repository: those with a run, a watch or commits, the newest activity first.
+    const repos: string[] = []
+    for (const r of [...list.filter(x => isLive(x.status)).map(x => x.repo), ...watching, ...knownList, ...list.map(x => x.repo), ...infos.map(x => x.repo)]) {
+      if (!repos.includes(r)) repos.push(r)
+    }
+    const lastAt = (repo: string) =>
+      Math.max(0, ...list.filter(x => x.repo === repo).map(x => x.startedAt), ...(infos.find(x => x.repo === repo)?.commits.map(c => c.at) ?? []))
+    repos.sort((a, b) => {
+      const la = list.some(x => x.repo === a && isLive(x.status)) || watching.includes(a) ? 1 : 0
+      const lb = list.some(x => x.repo === b && isLive(x.status)) || watching.includes(b) ? 1 : 0
+      return lb - la || lastAt(b) - lastAt(a)
+    })
+    const hues = huesFor(repos)
+    const liveCount = list.filter(x => isLive(x.status)).length
+
+    const toggle = (repo: string, key: keyof SectionView, now: boolean) => async () => {
+      const { value: cur = {} } = await $.state.get(SECTIONS)
+      // The stored value when there is one: a second click before the redraw flips back.
+      const shownNow = cur[repo]?.[key] ?? now
+      await $.state.set(SECTIONS, { ...cur, [repo]: { ...(cur[repo] ?? {}), [key]: !shownNow } })
+    }
+
+    const stepRow = (s: GhStep, key: string, hue: string) => {
+      const t = s.startedAt ? clockTime((s.endedAt || clk.now) - s.startedAt) : ''
+      const color = tintOf(s.status, s.conclusion, hue)
+      return (
+        <Box key={key} flexDirection="row" justifyContent="space-between" width={cw}>
+          <Box width={cw - t.length - 1}>
+            <Text color={color} dimColor={s.status === 'queued' || s.conclusion === 'skipped'} bold={s.status === 'in_progress'} wrap="truncate-end">
+              {cut(`${markOf(s.status, s.conclusion)} ${s.name}`, cw - t.length - 1)}
+            </Text>
+          </Box>
+          <Text dimColor>{t}</Text>
+        </Box>
+      )
+    }
+
+    const runCard = (r: GhRun, hue: string) => {
+      const isRunLive = isLive(r.status)
+      const isOpen = isRunLive || open.includes(r.id)
+      const time = clockTime((isRunLive ? Math.max(clk.now, r.startedAt) : r.endedAt) - r.startedAt)
+      const { done: d, total } = stepCount(r)
+      const color = tintOf(r.status, r.conclusion, hue)
+      const meta = [r.event, r.branch, r.sha].filter(Boolean).join(' · ')
+      const failed = r.jobs.flatMap(j => j.steps).find(s => s.conclusion === 'failure')
+      const lead = isRunLive
+        ? r.status === 'in_progress'
+          ? `Шаг ${Math.min(d + 1, total || 1)} из ${total || '?'}`
+          : 'В очереди'
+        : r.conclusion === 'success'
+          ? `Готово · ${plural(total, 'шаг', 'шага', 'шагов')}`
+          : r.conclusion === 'cancelled'
+            ? 'Отменён'
+            : `Ошибка${failed ? ` · ${failed.name}` : ''}`
+      return (
+        <Box key={`run-${r.id}`} flexDirection="column" width={bw} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between" width={cw}>
+            <Box width={cw - 2}>
+              <Text bold wrap="truncate-end">
+                {cut(r.name, cw - 2)}
+              </Text>
+            </Box>
+            <Text bold color={isRunLive ? hue : color}>
+              {markOf(r.status, r.conclusion)}
+            </Text>
+          </Box>
+          <Box flexDirection="row" justifyContent="space-between" width={cw}>
+            <Text dimColor wrap="truncate-end">
+              {cut(meta, Math.max(4, cw - time.length - 1))}
+            </Text>
+            <Text dimColor>{time}</Text>
+          </Box>
+          <Text bold={isRunLive} color={isRunLive ? hue : color} wrap="truncate-end">
+            {cut(lead, cw)}
+          </Text>
+          {total > 0 ? (
+            <Progress key={`p-${r.id}`} label={`${r.name}: ${d} из ${total} шагов`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive ? hue : color} />
+          ) : null}
+          {isOpen
+            ? r.jobs.map(j => (
+                <Box key={`job-${j.id}`} flexDirection="column" width={cw} marginTop={1}>
+                  {r.jobs.length > 1 || !j.steps.length ? (
+                    <Text dimColor wrap="truncate-end">
+                      {cut(`${markOf(j.status, j.conclusion)} job: ${j.name}`, cw)}
+                    </Text>
+                  ) : null}
+                  {j.steps.map((s, i) => stepRow(s, `s-${j.id}-${i}`, hue))}
+                </Box>
+              ))
+            : null}
+          <Box flexDirection="row" gap={2}>
+            {!isRunLive ? (
+              <Button
+                key={`toggle-${r.id}`}
+                label={isOpen ? 'Скрыть шаги' : 'Шаги'}
+                onPress={async () => {
+                  const { value: cur = [] } = await $.state.get(OPEN)
+                  await $.state.set(OPEN, cur.includes(r.id) ? cur.filter(x => x !== r.id) : [...cur, r.id])
+                }}
+              />
+            ) : null}
+            {r.url ? <Link key={`link-${r.id}`} href={r.url} label="Открыть на GitHub" /> : null}
+          </Box>
+        </Box>
+      )
+    }
+
+    const FILE_MARK: Record<string, string> = { added: 'A', removed: 'D', renamed: 'R', copied: 'C' }
+    const fileRow = (sha: string, f: GhFile, i: number, hue: string) => {
+      const letter = FILE_MARK[f.status] ?? 'M'
+      const color = f.status === 'removed' ? BAD : hue
+      const plus = f.additions > 0 ? `+${f.additions}` : ''
+      const minus = f.deletions > 0 ? `−${f.deletions}` : ''
+      const sizeW = (plus ? plus.length + 1 : 0) + minus.length
+      const nameW = Math.max(6, cw - 2 - sizeW - 1)
+      // Keep the file's own name: cut the path from the left.
+      const name = f.name.length > nameW ? `…${f.name.slice(-(nameW - 1))}` : f.name
+      return (
+        <Box key={`f-${sha}-${i}`} flexDirection="row" justifyContent="space-between" width={cw}>
+          <Box flexDirection="row" width={cw - sizeW - 1}>
+            <Text color={color}>{`${letter} `}</Text>
+            <Text dimColor wrap="truncate-start">
+              {name}
+            </Text>
+          </Box>
+          <Box flexDirection="row">
+            {plus ? <Text color={hue}>{`${plus}${minus ? ' ' : ''}`}</Text> : null}
+            {minus ? <Text color={BAD}>{minus}</Text> : null}
+          </Box>
+        </Box>
+      )
+    }
+
+    const commitCard = (repo: string, c: GhCommit, hue: string) => {
+      const plusC = c.additions > 0 ? `+${c.additions}` : ''
+      const minusC = c.deletions > 0 ? `−${c.deletions}` : ''
+      const sizes = c.files >= 0 ? [plusC, minusC].filter(Boolean).join(' ') : ''
+      const meta = [c.author, ago(clk.now, c.at), c.files >= 0 ? filesWord(c.files) : ''].filter(Boolean).join(' · ')
+      // State saved by 0.2.x has names only: draw them as modified files.
+      const files: GhFile[] = c.fileList?.length ? c.fileList : c.names.map(name => ({ name, status: 'modified', additions: -1, deletions: -1 }))
+      const openKey = `${repo}@${c.sha}`
+      const isOpen = openCommits.includes(openKey)
+      const shownFiles = isOpen ? files : files.slice(0, SHOW_FILES)
+      return (
+        <Box key={`c-${repo}-${c.sha}`} flexDirection="column" width={bw} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between" width={cw}>
+            <Box width={cw - 8}>
+              <Text bold wrap="truncate-end">
+                {cut(c.title, cw - 8)}
+              </Text>
+            </Box>
+            <Text dimColor>{c.sha}</Text>
+          </Box>
+          <Box flexDirection="row" justifyContent="space-between" width={cw}>
+            <Box width={Math.max(4, cw - sizes.length - 1)}>
+              <Text dimColor wrap="truncate-end">
+                {cut(meta, Math.max(4, cw - sizes.length - 1))}
+              </Text>
+            </Box>
+            {c.files >= 0 ? (
+              <Box flexDirection="row">
+                {plusC ? <Text color={hue}>{`${plusC}${minusC ? ' ' : ''}`}</Text> : null}
+                {minusC ? <Text color={BAD}>{minusC}</Text> : null}
+              </Box>
+            ) : null}
+          </Box>
+          {shownFiles.map((f, i) => fileRow(c.sha, f, i, hue))}
+          <Box flexDirection="row" gap={2}>
+            {files.length > SHOW_FILES ? (
+              <Button
+                key={`more-${repo}-${c.sha}`}
+                label={isOpen ? 'Свернуть' : `Ещё ${filesWord(files.length - SHOW_FILES)}`}
+                onPress={async () => {
+                  const { value: cur = [] } = await $.state.get(OPEN_COMMITS)
+                  await $.state.set(OPEN_COMMITS, cur.includes(openKey) ? cur.filter(x => x !== openKey) : [...cur, openKey])
+                }}
+              />
+            ) : null}
+            {c.url ? <Link key={`cl-${c.sha}`} href={c.url} label="Открыть коммит" /> : null}
+          </Box>
+          {isOpen && c.files > files.length ? <Text dimColor>{`ещё ${filesWord(c.files - files.length)} на GitHub`}</Text> : null}
+        </Box>
+      )
+    }
+
+    const pullCard = (repo: string, p: GhPull, hue: string) => {
+      const mark = p.checks === 'ok' ? '✓ проверки' : p.checks === 'fail' ? '✗ проверки' : p.checks === 'running' ? '● проверки' : ''
+      const color = p.checks === 'fail' ? BAD : p.checks === 'none' ? undefined : hue
+      const meta = [`${p.head} → ${p.base}`, p.files >= 0 ? filesWord(p.files) : '', ago(clk.now, p.at)].filter(Boolean).join(' · ')
+      return (
+        <Box key={`p-${repo}-${p.number}`} flexDirection="column" width={bw} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between" width={cw}>
+            <Box width={Math.max(4, cw - mark.length - 1)}>
+              <Text bold wrap="truncate-end">
+                {cut(`#${p.number} ${p.title}`, Math.max(4, cw - mark.length - 1))}
+              </Text>
+            </Box>
+            {mark ? <Text color={color}>{mark}</Text> : null}
+          </Box>
+          <Text dimColor wrap="truncate-end">
+            {cut(meta, cw)}
+          </Text>
+          {p.url ? <Link key={`pl-${p.number}`} href={p.url} label="Открыть PR" /> : null}
+        </Box>
+      )
+    }
+
+    const block = (repo: string, index: number) => {
+      const hue = hues.get(repo) ?? LIVE
+      const view = sections[repo] ?? {}
+      // Runs of this chat only.
+      const repoRuns = list.filter(x => x.repo === repo && (isLive(x.status) || x.startedAt >= since - SLACK_MS))
+      const liveRuns = repoRuns.filter(x => isLive(x.status))
+      const info = infos.find(x => x.repo === repo)
+      // Defaults: Actions open while a run is live, commits open on the top block.
+      const showActions = view.actions ?? liveRuns.length > 0
+      const showCommits = view.commits ?? index === 0
+      const showPulls = view.pulls ?? false
+      const showAll = view.more ?? false
+      const isWaiting = watching.includes(repo) && !liveRuns.length
+      const head = liveRuns[0] ?? repoRuns[0]
+      const status = head
+        ? isLive(head.status)
+          ? `● ${head.name} · ${clockTime(Math.max(clk.now, head.startedAt) - head.startedAt)}`
+          : `${markOf(head.status, head.conclusion)} ${head.name} · ${ago(clk.now, head.endedAt || head.startedAt)}`
+        : isWaiting
+          ? '○ жду запуск…'
+          : ''
+      const statusColor = head ? tintOf(head.status, head.conclusion, hue) : hue
+      const last = info?.commits[0]
+      const commits = info ? (showAll ? info.commits : info.commits.slice(0, SHOW_COMMITS)) : []
+      const pullsLabel = info?.pullsDenied ? 'PR' : `PR ${info?.pulls.length ?? 0}`
+      const tab = (label: string, isOn: boolean, key: keyof SectionView) => (
+        <Button key={`tab-${repo}-${key}`} label={isOn ? `▾ ${label}` : `▸ ${label}`} onPress={toggle(repo, key, isOn)} />
+      )
+      return (
+        <Box key={`blk-${repo}`} flexDirection="column" width={width} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
+          <Box flexDirection="row" justifyContent="space-between" width={bw}>
+            <Box flexDirection="row">
+              <Text color={hue}>{'● '}</Text>
+              <Text bold>{cut(short(repo), Math.max(6, Math.floor(bw / 2)))}</Text>
+            </Box>
+            <Text color={statusColor} wrap="truncate-end">
+              {cut(status, Math.max(4, bw - short(repo).length - 4))}
+            </Text>
+          </Box>
+          <Box flexDirection="row" gap={1} marginTop={1}>
+            {tab(`Actions ${repoRuns.length}`, showActions, 'actions')}
+            {tab(`Коммиты ${info?.commits.length ?? 0}`, showCommits, 'commits')}
+            {tab(pullsLabel, showPulls, 'pulls')}
+            <Button
+              key={`forget-${repo}`}
+              label="Скрыть"
+              onPress={async () => {
+                runs = runs.filter(x => x.repo !== repo)
+                await forget($, repo)
+              }}
+            />
+          </Box>
+          {!showActions && !showCommits && !showPulls && last ? (
+            <Text dimColor wrap="truncate-end">
+              {cut(`Последний коммит: ${last.title} · ${last.sha} · ${ago(clk.now, last.at)}`, bw)}
+            </Text>
+          ) : null}
+          {showActions ? (
+            <Box key={`a-${repo}`} flexDirection="column" width={bw} marginTop={1}>
+              {repoRuns.length === 0 ? <Text dimColor>{isWaiting ? 'Жду запуск…' : 'Запусков пока нет.'}</Text> : null}
+              {repoRuns.map(r => runCard(r, hue))}
+            </Box>
+          ) : null}
+          {showCommits ? (
+            <Box key={`cm-${repo}`} flexDirection="column" width={bw} marginTop={1}>
+              <Box flexDirection="row" justifyContent="space-between" width={bw}>
+                <Text dimColor>{info ? `Коммиты · ${info.branch}` : 'Коммиты загружаются…'}</Text>
+                {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch}`} label="Все коммиты" /> : null}
+              </Box>
+              {info && info.commits.length === 0 ? <Text dimColor>В этой переписке коммитов не было.</Text> : null}
+              {commits.map(c => commitCard(repo, c, hue))}
+              {info && info.commits.length > SHOW_COMMITS ? (
+                <Button
+                  key={`morec-${repo}`}
+                  label={showAll ? 'Свернуть' : `Ещё ${plural(info.commits.length - SHOW_COMMITS, 'коммит', 'коммита', 'коммитов')}`}
+                  onPress={toggle(repo, 'more', showAll)}
+                />
+              ) : null}
+            </Box>
+          ) : null}
+          {showPulls ? (
+            <Box key={`pr-${repo}`} flexDirection="column" width={bw} marginTop={1}>
+              {!info ? <Text dimColor>PR загружаются…</Text> : null}
+              {info?.pullsDenied ? (
+                <Text dimColor wrap="wrap">
+                  Нет доступа: токену GitHub нужно право Pull requests (чтение).
+                </Text>
+              ) : info && info.pulls.length === 0 ? (
+                <Text dimColor>Открытых PR нет.</Text>
+              ) : null}
+              {info && !info.pullsDenied ? info.pulls.map(p => pullCard(repo, p, hue)) : null}
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+
+    return (
+      <Box flexDirection="column" width={width}>
+        <Box flexDirection="row" justifyContent="space-between" width={width} marginBottom={1}>
+          <Text bold>GitHub</Text>
+          <Text dimColor>{`${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}${liveCount ? ` · идёт ${liveCount}` : ''}`}</Text>
+        </Box>
+        {problem ? (
+          <Text color={BAD} wrap="wrap">
+            {problem}
+          </Text>
+        ) : null}
+        {repos.length === 0 ? (
+          <Text dimColor wrap="wrap">
+            Пока пусто. После git push или запуска workflow здесь появится блок репозитория. Открыть вручную: /github owner/repo
+          </Text>
+        ) : null}
+        {repos.map((repo, i) => block(repo, i))}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const { value: rawRuns = [] } = await $.state.get(RUNS)
+    const list = normRuns(rawRuns)
+    const { value: tick = { now: 0 } } = await $.state.get(CLOCK)
+    // The 1 s ticker runs only while a run is live: "3 мин назад" must not freeze after.
+    const clk = { now: Math.max(tick.now, Date.now()) }
+    const { value: watching = [] } = await $.state.get(WATCHING)
+    // Live runs first: a newer finished run must not hide one still going.
+    const shown = list
+      .filter(r => isLive(r.status) || clk.now - r.endedAt < BAND_HOLD_MS)
+      .sort((x, y) => Number(isLive(y.status)) - Number(isLive(x.status)))
+    const waiting = watching.filter(repo => !list.some(r => r.repo === repo && isLive(r.status)))
+    if (!shown.length && !waiting.length) return next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const width = Math.max(20, e.props.bodyColumns)
+    const r = shown[0]
+    let text = ''
+    let color: string | undefined
+    if (r) {
+      const { done: d, total } = stepCount(r)
+      const time = clockTime((isLive(r.status) ? Math.max(clk.now, r.startedAt) : r.endedAt) - r.startedAt)
+      const what = isLive(r.status) ? (total ? `${d}/${total} шагов` : 'в очереди') : r.conclusion === 'success' ? 'готово' : r.conclusion === 'cancelled' ? 'отменён' : 'ошибка'
+      text = `${markOf(r.status, r.conclusion)} ${short(r.repo)} · ${r.name} · ${what} · ${time}`
+      if (shown.length > 1) text += ` · ещё ${shown.length - 1}`
+      // The block's colour, from the same set of repositories the pane draws.
+      const { value: knownList = [] } = await $.state.get(KNOWN)
+      const { value: infos = [] } = await $.state.get(REPOS)
+      const all = [...new Set([...list.map(x => x.repo), ...watching, ...knownList, ...infos.map(x => x.repo)])]
+      color = tintOf(r.status, r.conclusion, huesFor(all).get(r.repo) ?? LIVE)
+    } else {
+      text = `○ ${short(waiting[0]!)} · жду запуск GitHub Actions…`
+    }
+    return (
+      <Box flexDirection="row" justifyContent="space-between" width={width}>
+        <Box width={width - 10}>
+          <Text color={color} wrap="truncate-end">
+            {cut(text, width - 10)}
+          </Text>
+        </Box>
+        <Button key="open" label="Панель" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+      </Box>
+    )
+  })
+}

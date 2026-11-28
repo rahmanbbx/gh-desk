@@ -1,0 +1,15 @@
+{
+  "name": "gh-desk",
+  "owner": {
+    "name": "rahmanbbx"
+  },
+  "description": "GitHub Desk for Claude Code: live GitHub Actions runs, commits and pull requests in a side pane",
+  "plugins": [
+    {
+      "name": "gh-desk",
+      "source": "./",
+      "description": "After git push or a workflow run, a side pane with the GitHub Actions runs (jobs, steps, status), commits and pull requests of this chat, one coloured block per repository",
+      "version": "0.7.0"
+    }
+  ]
+}
