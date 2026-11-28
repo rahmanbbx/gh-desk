@@ -75,16 +75,31 @@ let sessionSince = 0
 // A chat's entry is dropped this long after its last write.
 const STORE_TTL_MS = 3 * 24 * 3600 * 1000
 
-// /clear or a resume goes on under a new session id without session.start: start over,
-// so the pane never shows another chat's repositories.
+// /clear or a resume goes on under a new session id without session.start: switch to that
+// chat's own saved repositories (none for a new chat), so the pane never shows another chat's.
+type StoredChat = { since?: unknown; known?: unknown }
+// A start time from the store, or now when it is missing or broken (NaN would hide everything).
+const validSince = (v: unknown, now: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= now ? v : now)
+const storedKnownOf = (raw: StoredChat | undefined) =>
+  Array.isArray(raw?.known) ? raw.known.filter((x): x is string => typeof x === 'string') : []
+
 async function sessionChanged($: EngineInterface): Promise<boolean> {
   const id = await $.session.id().catch(() => '')
+  // The id showed up only after restore: adopt it, nothing to reset.
+  if (id && !sessionKey && sessionSince) {
+    sessionKey = `s:${id}`
+    await saveKnown($)
+    return false
+  }
   if (!id || !sessionKey || `s:${id}` === sessionKey) return false
   sessionKey = `s:${id}`
-  sessionSince = await $.clock.now()
-  known = []
+  // A resumed chat gets its own repositories and start time back; a new one starts empty.
+  const raw = (await $.store.get(sessionKey).catch(() => undefined)) as StoredChat | undefined
+  sessionSince = validSince(raw?.since, await $.clock.now())
+  known = storedKnownOf(raw)
   runs = []
   watches.clear()
+  pushedBranch.clear()
   seen.clear()
   pendingRefresh.clear()
   await $.state.set(SINCE, sessionSince)
@@ -172,7 +187,7 @@ async function readToken($: EngineInterface): Promise<string | null> {
 }
 
 // Never let a token or an auth header reach the log.
-const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[hidden]')
+const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[hidden]').replace(/\/\/[^\s/@]+@/g, '//[hidden]@')
 
 type GhResult = { status: number; data: any | null }
 
@@ -216,10 +231,13 @@ async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhR
   const status = res.status
   if (status === 401) {
     token = null
+    // A new token may read PRs: ask again.
+    pullsForbidden.clear()
     await setProblem($, 'GitHub rejected the token (401)')
     return { status, data: null }
   }
-  if (status === 429 || (status === 403 && res.headers['x-ratelimit-remaining'] === '0')) {
+  // A secondary rate limit is a 403 with retry-after: a pause, not a missing permission.
+  if (status === 429 || (status === 403 && (res.headers['x-ratelimit-remaining'] === '0' || res.headers['retry-after']))) {
     const reset = Number(res.headers['x-ratelimit-reset'] ?? 0) * 1000
     const retry = Number(res.headers['retry-after'] ?? 0) * 1000
     rateUntil = Math.max(reset, now + (retry || 60_000))
@@ -254,23 +272,42 @@ const commitDetails = new Map<string, { files: number; additions: number; deleti
 const SHOW_FILES = 3
 const KEEP_FILES = 50
 const pullFiles = new Map<string, number>()
-const pullsForbidden = new Set<string>()
+// Repository → when GitHub said 403 to its PRs: asked again after PULLS_RETRY_MS (the token may be fixed).
+const pullsForbidden = new Map<string, number>()
+const PULLS_RETRY_MS = 10 * 60_000
 const pullChecks = new Map<string, GhPull['checks']>()
 const defaultBranch = new Map<string, string>()
+// The branch this chat last pushed to, per repository: its commits are the ones to show,
+// even when it is not the default branch.
+const pushedBranch = new Map<string, string>()
 
 async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | null> {
-  let branch = defaultBranch.get(repo)
-  if (!branch) {
+  let main = defaultBranch.get(repo)
+  if (!main) {
     const { status, data: info } = await ghr($, `/repos/${repo}`, true)
     if (!info) {
       // No such repository for this token (a misheard name): stop following it.
       if (status === 404) await forget($, repo)
       return null
     }
-    branch = String(info.default_branch ?? 'main')
-    defaultBranch.set(repo, branch)
+    main = String(info.default_branch ?? 'main')
+    defaultBranch.set(repo, main)
   }
-  const list = await gh($, `/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=${KEEP_COMMITS}`)
+  let branch = pushedBranch.get(repo) ?? main
+  const url = (b: string) => `/repos/${repo}/commits?sha=${encodeURIComponent(b)}&per_page=${KEEP_COMMITS}`
+  let lr = await ghr($, url(branch), true)
+  // The pushed branch is gone (merged and deleted): back to the default branch.
+  if ((lr.status === 404 || lr.status === 422) && branch !== main) {
+    pushedBranch.delete(repo)
+    branch = main
+    lr = await ghr($, url(main), true)
+  }
+  // The default branch was renamed: look it up again next time.
+  if (lr.status === 404 || lr.status === 422) defaultBranch.delete(repo)
+  // A failed call (rate limit, timeout, 5xx) keeps what the pane already shows; 409 is an empty repository.
+  if (!lr.data && ![404, 409, 422].includes(lr.status)) return null
+  if (lr.data) await setProblem($, null)
+  const list = lr.data
   const commits: GhCommit[] = []
   // Only commits made since this chat began: what the person is doing now.
   const fresh = (Array.isArray(list) ? list : []).filter(
@@ -302,7 +339,8 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
       sha: sha.slice(0, 7),
       title: String(c.commit?.message ?? '').split('\n')[0]!,
       author: String(c.commit?.author?.name ?? c.author?.login ?? ''),
-      at: ms(c.commit?.author?.date) || ms(c.commit?.committer?.date),
+      // The committer date, as the filter above: a rebased or cherry-picked commit is new.
+      at: ms(c.commit?.committer?.date) || ms(c.commit?.author?.date),
       url: String(c.html_url ?? ''),
       files: d?.files ?? -1,
       additions: d?.additions ?? 0,
@@ -312,8 +350,13 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
     })
   }
   // A 403 here means the token lacks Pull requests: read; ask again only after a reload.
-  const pr = pullsForbidden.has(repo) ? { status: 403, data: null } : await ghr($, `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${KEEP_PULLS}`, true)
-  if (pr.status === 403) pullsForbidden.add(repo)
+  const deniedAt = pullsForbidden.get(repo)
+  const askPulls = deniedAt === undefined || (await $.clock.now()) - deniedAt > PULLS_RETRY_MS
+  const pr = askPulls ? await ghr($, `/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${KEEP_PULLS}`, true) : { status: 403, data: null }
+  if (askPulls && pr.status === 403) pullsForbidden.set(repo, await $.clock.now())
+  else if (pr.data) pullsForbidden.delete(repo)
+  // A failed call (rate limit, timeout, 5xx) keeps what the pane already shows.
+  if (!pr.data && pr.status !== 403) return null
   const pullsRaw = pr.data
   const pulls: GhPull[] = []
   // This chat only: PRs opened or updated since it began.
@@ -341,7 +384,8 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
         else if (items.some(x => ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(String(x.conclusion)))) checks = 'fail'
         else checks = 'ok'
       }
-      if (ar && checks !== 'running') pullChecks.set(key, checks)
+      // "No runs" right after a PR opens may only mean GitHub has not started them yet.
+      if (ar && checks !== 'running' && (items.length || (await $.clock.now()) - ms(p.updated_at) > 120_000)) pullChecks.set(key, checks)
     }
     pulls.push({
       number,
@@ -365,7 +409,8 @@ async function refreshRepos($: EngineInterface, only?: string) {
   if (refreshing) return
   refreshing = true
   try {
-    if (await sessionChanged($)) return
+    // Another chat's repositories came back from the store: load them.
+    if (await sessionChanged($)) for (const r of known) pendingRefresh.add(r)
     while (pendingRefresh.size) {
       const repo = [...pendingRefresh][0]!
       pendingRefresh.delete(repo)
@@ -540,7 +585,8 @@ async function poll($: EngineInterface) {
 
 async function pollRepo($: EngineInterface, repo: string) {
   const now = await $.clock.now()
-  const { status, data } = await ghr($, `/repos/${repo}/actions/runs?per_page=10`, true)
+  // 30: one push can start more than ten workflows.
+  const { status, data } = await ghr($, `/repos/${repo}/actions/runs?per_page=30`, true)
   if (!data) {
     if (status === 404) {
       await forget($, repo)
@@ -549,6 +595,15 @@ async function pollRepo($: EngineInterface, repo: string) {
       } catch {
         // The toast is only a hint.
       }
+      return
+    }
+    if (status === 403) await setProblem($, `No access to Actions of ${repo} (403): the token needs Actions (read)`)
+    // A failed poll (no token, 401, 403, 5xx, timeout) must still end the watch, or it polls
+    // forever and the band waits for good. A rate limit keeps it open until the limit lifts.
+    const w0 = watches.get(repo)
+    if (w0) {
+      if (status === 429) w0.until = Math.max(w0.until, rateUntil + POLL_MS * 3)
+      else if (now > w0.until && !runs.some(x => x.repo === repo && isLive(x.status))) watches.delete(repo)
     }
     return
   }
@@ -636,14 +691,17 @@ async function restore($: EngineInterface) {
   runs = saved.map(r => ({ ...r, jobs: (r.jobs ?? []).map(j => ({ ...j, steps: j.steps ?? [] })) }))
   // This chat only: its repositories and its start time live in $.store under its own
   // session id, so they outlive /reload-plugins but never show up in another chat.
-  sessionKey = `s:${await $.session.id().catch(() => 'none')}`
+  // Repositories an event before session.start already followed in this chat. The global
+  // KNOWN state is not read: it may hold another chat's repositories.
+  const early = sessionKey ? [] : known
+  // No session id: nothing is saved, rather than one "s:none" entry shared by every chat.
+  const sid = await $.session.id().catch(() => '')
+  sessionKey = sid ? `s:${sid}` : ''
   const now = await $.clock.now()
-  const raw = (await $.store.get(sessionKey).catch(() => undefined)) as { since?: number; known?: unknown } | undefined
-  sessionSince = typeof raw?.since === 'number' ? raw.since : now
+  const raw = sessionKey ? ((await $.store.get(sessionKey).catch(() => undefined)) as StoredChat | undefined) : undefined
+  sessionSince = validSince(raw?.since, now)
   await $.state.set(SINCE, sessionSince)
-  const storedKnown = Array.isArray(raw?.known) ? raw.known.filter((x): x is string => typeof x === 'string') : []
-  const { value: savedKnown = [] } = await $.state.get(KNOWN)
-  known = [...new Set([...savedKnown, ...storedKnown])]
+  known = [...new Set([...early, ...storedKnownOf(raw)])]
   // Runs from before this chat (0.4.2 loaded a repository's history): drop them.
   runs = runs.filter(r => known.includes(r.repo) && (r.startedAt >= sessionSince - SLACK_MS || isLive(r.status)))
   runs.forEach(r => seen.add(r.id))
@@ -667,7 +725,7 @@ let login: string | null = null
 // "app", "someone/app" (a misheard owner), a URL: the repository GitHub knows,
 // trying the token owner's account when the given owner has no such repository.
 async function resolveRepo($: EngineInterface, input: string): Promise<string | null> {
-  const text = input.trim().replace(/\.git$/, '')
+  const text = input.trim().replace(/\/+$/, '').replace(/\.git$/, '')
   const named = REPO_RE.test(text) ? text : repoInText(text)
   const name = named ? named.split('/')[1]! : /^[\w.-]+$/.test(text) ? text : null
   if (!name) return null
@@ -695,10 +753,13 @@ async function forget($: EngineInterface, repo: string) {
   syncInfoTimer($)
 }
 
-async function watch($: EngineInterface, given: string, why: string) {
+async function watch($: EngineInterface, given: string, why: string, branch?: string | null) {
   await sessionChanged($)
   // "Owner/App" from a remote and "owner/app" from GitHub: one block.
   const repo = known.find(k => k.toLowerCase() === given.toLowerCase()) ?? given
+  // A branch: show its commits. '': back to the default branch. null/undefined: keep.
+  if (branch) pushedBranch.set(repo, branch)
+  else if (branch === '') pushedBranch.delete(repo)
   const now = await $.clock.now()
   const w = watches.get(repo)
   watches.set(repo, { since: w ? Math.min(w.since, now) : now, until: now + GRACE_MS })
@@ -728,9 +789,11 @@ const winPath = (p: string) =>
 function repoInText(text: string): string | null {
   // The API form first: api.github.com/repos/owner/name would read as owner "repos".
   const m =
-    /\/repos\/([\w.-]+\/[\w.-]+?)\/(?:actions|dispatches)/.exec(text) ??
-    /(?:^|\s)(?:-R|--repo)[\s=]+["']?([\w.-]+\/[\w.-]+)/.exec(text) ??
-    /(?<!api\.)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?(?=[/\s"'`]|$)/.exec(text)
+    // `gh api repos/owner/name/...` has no leading slash.
+    /(?:^|[\s"'/])repos\/([\w.-]+\/[\w.-]+?)\/(?:actions|dispatches)/.exec(text) ??
+    /(?:^|\s)(?:-R|--repo)[\s=]+["']?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=["'`\s]|$)/.exec(text) ??
+    // An ssh alias (github.com-work:o/r) and a port (github.com:443/o/r) still name o/r.
+    /(?<!api\.)(?<![\w-])github\.com(?:-[\w-]+|:\d+)?[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?(?=[/\s"'`]|$)/.exec(text)
   return m ? m[1]! : null
 }
 
@@ -739,8 +802,26 @@ function repoInText(text: string): string | null {
 function repoOfPushOutput(result: unknown): string | null {
   if (result === undefined || result === null) return null
   const text = typeof result === 'string' ? result : JSON.stringify(result)
-  const m = /(?:^|[\s"']|\\[nr])To\s+(?:https?:\/\/(?:[^@\s/]+@)?|ssh:\/\/git@|git@)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=\s|\\[nr]|["'`]|$)/.exec(text)
+  const m = /(?:^|[\s"']|\\[nr])To\s+(?:https?:\/\/(?:[^@\s/]+@)?|ssh:\/\/git@|git@)?github\.com(?:-[\w-]+|:\d+)?[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=\s|\\[nr]|["'`]|$)/.exec(text)
   return m ? m[1]! : null
+}
+
+// A tool result as plain text with real line breaks (a JSON result spells them \n).
+function outputText(result: unknown): string {
+  if (result === undefined || result === null) return ''
+  return (typeof result === 'string' ? result : JSON.stringify(result)).replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\r/g, '')
+}
+
+// The branch a git push updated: "   abc..def  main -> main" or " * [new branch]  x -> x".
+// Tags, deleted and rejected refs are not a branch to show.
+function branchOfPushOutput(result: unknown): string | null {
+  const text = outputText(result)
+  for (const line of text.split('\n')) {
+    if (/\[(?:new tag|deleted|rejected|remote rejected|up to date)\]/.test(line)) continue
+    const m = /^\s*[ +*!=-]?\s*(?:\[[^\]]+\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+(\S+)/.exec(line)
+    if (m) return m[1]!.replace(/["',}]+$/, '').replace(/^refs\/heads\//, '')
+  }
+  return null
 }
 
 // The command with every quoted span turned into Q's of the same length: "git push"
@@ -748,10 +829,10 @@ function repoOfPushOutput(result: unknown): string | null {
 // place still matches the original text.
 const masked = (cmd: string) => cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, q => 'Q'.repeat(q.length))
 
-// git at the start of a command (after ; && || | ( or a PowerShell &), then its global
-// options, then push.
+// git at the start of a command (after ; && || | ( { or a PowerShell &), after env/time
+// and VAR=value prefixes (GIT_CONFIG_COUNT=1 ... git push), then its global options, then push.
 const PUSH_RE =
-  /(?:^|[;&|\n(])\s*(?:&\s*)?(?:\S*[\\/])?git(?:\.exe)?(?:\s+(?:-C\s+\S+|-c\s+\S+|--(?:git-dir|work-tree|namespace)\s+\S+|--\S+))*\s+push\b/
+  /(?:^|[;&|\n({])\s*(?:&\s*)?(?:(?:env|time|command|then|do)\s+)*(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*[\\/])?git(?:\.exe)?(?:\s+(?:-C\s+\S+|-c\s+\S+|--(?:git-dir|work-tree|namespace)\s+\S+|--\S+))*\s+push\b/
 
 function pushAt(cmd: string): number {
   const m = PUSH_RE.exec(masked(cmd))
@@ -760,7 +841,7 @@ function pushAt(cmd: string): number {
 
 function isDispatch(cmd: string) {
   // URLs sit in quotes, so this one reads the command as written.
-  return /\/actions\/workflows\/[^/\s]+\/dispatches|\/actions\/runs\/\d+\/(?:rerun|rerun-failed-jobs)|\/repos\/[\w.-]+\/[\w.-]+\/dispatches|\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b/.test(cmd)
+  return /\/actions\/workflows\/[^/\s]+\/dispatches|\/actions\/runs\/\d+\/(?:rerun|rerun-failed-jobs)|\/repos\/[\w.-]+\/[\w.-]+\/dispatches|\bgh(?:\.exe)?\s+workflow\s+run\b|\bgh(?:\.exe)?\s+run\s+rerun\b/.test(cmd)
 }
 
 // The folder of the push: the last `git -C <dir>` or `cd <dir>` before it.
@@ -904,19 +985,35 @@ export const register: Register = on => {
         const cmd = String(args.command ?? '')
         const at = pushAt(cmd)
         const push = at >= 0
+        const out = push ? outputText(ran.result) : ''
+        const branch = push ? branchOfPushOutput(ran.result) : null
+        // A push that updated nothing on GitHub: a dry run, every ref rejected (the exit code
+        // hidden by a pipe), "Everything up-to-date", or a remote that is not GitHub.
+        const idle =
+          push &&
+          (/\s(?:-n|--dry-run)\b/.test(masked(cmd)) ||
+            (!branch && /error: failed to push|!\s*\[(?:remote )?rejected\]|Everything up-to-date/.test(out)) ||
+            (/(?:^|\n)To\s+\S+/.test(out) && !repoOfPushOutput(ran.result)))
         // A rejected push or a failed dispatch started nothing on GitHub.
-        if ((push || isDispatch(cmd)) && ran.isError !== true) {
+        if ((push || isDispatch(cmd)) && ran.isError !== true && !idle) {
           const repo =
             (push ? repoOfPushOutput(ran.result) : repoInText(cmd)) ??
             (await repoOfDir($, dirOf(cmd, at))) ??
             repoInText(cmd)
-          if (repo) await watch($, repo, push ? 'git push' : 'dispatch')
+          if (repo) await watch($, repo, push ? 'git push' : 'dispatch', branch)
           else await log($, `no repo for a ${push ? 'push' : 'dispatch'} (${cmd.length} chars)`)
         }
-      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|merge_pull_request)$/.test(tool) && ran.isError !== true) {
+      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|merge_pull_request|create_pull_request|update_pull_request_branch)$/.test(tool) && ran.isError !== true) {
         const owner = String(args.owner ?? '')
         const name = String(args.repo ?? '')
-        if (owner && name) await watch($, `${owner}/${name}`, tool.replace('mcp__github__', ''))
+        const what = tool.replace('mcp__github__', '')
+        // push_files, create_or_update_file and delete_file name the branch they wrote to;
+        // a new PR's runs and commits are on its head ("fork:feature" names a fork's branch).
+        const raw = what === 'create_pull_request' ? args.head : args.branch
+        let branch: string | null = String(raw ?? '').trim().replace(/^refs\/heads\//, '').replace(/^[^:]+:/, '') || null
+        // A merge lands on the base branch: '' drops the branch this chat pushed to before.
+        if (what === 'merge_pull_request') branch = ''
+        if (owner && name) await watch($, `${owner}/${name}`, what, branch)
       }
     } catch (err) {
       await log($, `tool.call: ${String(err)}`)
@@ -1211,7 +1308,7 @@ export const register: Register = on => {
           ) : null}
           {showActions ? (
             <Box key={`a-${repo}`} flexDirection="column" width={bw} marginTop={1}>
-              {repoRuns.length === 0 ? <Text dimColor>{isWaiting ? 'Waiting for a run…' : 'No runs yet.'}</Text> : null}
+              {repoRuns.length === 0 ? <Text dimColor>{isWaiting ? 'Waiting for a run…' : 'No runs in this chat. The repository may have no workflows, or none run on this branch.'}</Text> : null}
               {repoRuns.map(r => runCard(r, hue))}
             </Box>
           ) : null}
@@ -1219,9 +1316,9 @@ export const register: Register = on => {
             <Box key={`cm-${repo}`} flexDirection="column" width={bw} marginTop={1}>
               <Box flexDirection="row" justifyContent="space-between" width={bw}>
                 <Text dimColor>{info ? `Commits · ${info.branch}` : 'Loading commits…'}</Text>
-                {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch}`} label="All commits" /> : null}
+                {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch.split('/').map(encodeURIComponent).join('/')}`} label="All commits" /> : null}
               </Box>
-              {info && info.commits.length === 0 ? <Text dimColor>No commits in this chat yet.</Text> : null}
+              {info && info.commits.length === 0 ? <Text dimColor wrap="wrap">{`No commits on ${info.branch} made in this chat yet (older ones are hidden).`}</Text> : null}
               {commits.map(c => commitCard(repo, c, hue))}
               {info && info.commits.length > SHOW_COMMITS ? (
                 <Button
@@ -1258,6 +1355,11 @@ export const register: Register = on => {
         {problem ? (
           <Text color={BAD} wrap="wrap">
             {problem}
+          </Text>
+        ) : null}
+        {!problem && infos.some(i => i.pullsDenied) ? (
+          <Text dimColor wrap="wrap">
+            PRs hidden: the token lacks the Pull requests (read) permission. The mod checks again every 10 minutes.
           </Text>
         ) : null}
         {repos.length === 0 ? (
@@ -1301,7 +1403,10 @@ export const register: Register = on => {
       const all = [...new Set([...list.map(x => x.repo), ...watching, ...knownList, ...infos.map(x => x.repo)])]
       color = tintOf(r.status, r.conclusion, huesFor(all).get(r.repo) ?? LIVE)
     } else {
-      text = `○ ${short(waiting[0]!)} · waiting for a GitHub Actions run…`
+      // No token, a rejected token or no Actions access: say so instead of waiting.
+      const { value: problem = null } = await $.state.get(PROBLEM)
+      text = problem ? `✗ ${short(waiting[0]!)} · ${problem}` : `○ ${short(waiting[0]!)} · waiting for a GitHub Actions run…`
+      if (problem) color = BAD
     }
     return (
       <Box flexDirection="row" justifyContent="space-between" width={width}>

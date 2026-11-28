@@ -107,7 +107,7 @@ test('a narrow pane still draws', async ($, on) => {
 
 // The engine beneath the mod for a push: a git remote, a token file, GitHub answering.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean; noRemote?: boolean; pushOut?: unknown }) => {
+const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean; noRemote?: boolean; pushOut?: unknown; failGitHub?: boolean }) => {
   on('session.start', (_: unknown, e: unknown) => ({ cwd: (e as { cwd: string }).cwd }))
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
@@ -133,6 +133,7 @@ const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; 
   on('http.fetch', (_: unknown, e: unknown) => {
     seen.urls.push(String((e as { url?: string }).url ?? JSON.stringify(e)))
     const url = String((e as { url?: string }).url ?? '')
+    if (seen.failGitHub) return { value: { status: 500, ok: false, headers: {}, text: '' } }
     const run = { id: 77, name: 'scrape', event: 'push', head_branch: 'main', head_sha: 'abcdef0', status: 'in_progress', conclusion: null, html_url: 'https://github.com/x', created_at: new Date(clock.now()).toISOString(), run_started_at: new Date(clock.now()).toISOString() }
     const body = /\/jobs/.test(url)
       ? { jobs: [{ id: 5, name: 'scrape', status: 'in_progress', conclusion: null, steps: [{ name: 'Run scrapers', status: 'in_progress', conclusion: null }] }] }
@@ -160,6 +161,78 @@ test('an ssh push names its repository too', async ($, on) => {
   await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'git push -u origin x' })
   expect(seen.logs.some(l => l.includes('watch octo/site (git push)'))).toBe(true)
+})
+
+test('a push to a branch that is not the default one lists that branch\'s commits', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To https://github.com/octo/site.git\n * [new branch]      feat/x -> feat/x' }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'git push -u origin feat/x' })
+  await clock.advance(3500)
+  expect(seen.urls.some(u => u.includes('/repos/octo/site/commits?sha=feat%2Fx'))).toBe(true)
+})
+
+test('a GitHub MCP write lists the commits of the branch it wrote to', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[] }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__github__create_or_update_file', owner: 'octo', repo: 'site', branch: 'test-push', path: 'a.md', content: 'x', message: 'm' } as never)
+  await clock.advance(3500)
+  expect(seen.logs.some(l => l.includes('watch octo/site (create_or_update_file)'))).toBe(true)
+  expect(seen.urls.some(u => u.includes('/repos/octo/site/commits?sha=test-push'))).toBe(true)
+})
+
+test('a push behind GIT_CONFIG_* variables is still a push', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main' }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic x" git push origin main' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (git push)'))).toBe(true)
+})
+
+test('a push inside a PowerShell if block is a push', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main' }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'PowerShell', command: 'git commit -m x; if ($?) { git push }' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (git push)'))).toBe(true)
+})
+
+test('a rejected push, a dry run and an up-to-date push start nothing', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To https://github.com/octo/site.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs' as string }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'git push 2>&1 | tail -3' })
+  seen.pushOut = 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main'
+  await $.tool.call({ tool: 'Bash', command: 'git push --dry-run' })
+  seen.pushOut = 'Everything up-to-date'
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  expect(seen.logs.some(l => l.includes('watch '))).toBe(false)
+  expect(seen.opens).toBe(0)
+})
+
+test('gh api without a leading slash names its repository', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'gh api repos/octo/site/actions/workflows/ci.yml/dispatches -f ref=main' })
+  await $.tool.call({ tool: 'PowerShell', command: 'gh.exe workflow run ci.yml -R octo/other.git' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (dispatch)'))).toBe(true)
+  expect(seen.logs.some(l => l.includes('watch octo/other (dispatch)'))).toBe(true)
+})
+
+test('a watch whose polls fail still ends', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main', failGitHub: true }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'git push' })
+  for (let i = 0; i < 40; i++) await clock.advance(5000)
+  const polls = () => seen.urls.filter(u => u.includes('/actions/runs')).length
+  expect(polls()).toBeGreaterThan(0)
+  const before = polls()
+  for (let i = 0; i < 6; i++) await clock.advance(5000)
+  // No more polling once the grace time is over.
+  expect(polls()).toBe(before)
 })
 
 test('a git push starts watching its repository and opens the pane', async ($, on) => {

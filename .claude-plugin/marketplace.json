@@ -9,7 +9,7 @@
       "name": "gh-desk",
       "source": "./",
       "description": "After git push or a workflow run, a side pane with the GitHub Actions runs (jobs, steps, status), commits and pull requests of this chat, one coloured block per repository",
-      "version": "0.8.1"
+      "version": "0.9.0"
     }
   ]
 }
