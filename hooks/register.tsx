@@ -12,7 +12,7 @@ const OPEN = { plugin: 'gh-desk', key: 'open' } as const
 const OPEN_COMMITS = { plugin: 'gh-desk', key: 'openCommits' } as const
 const SECTIONS = { plugin: 'gh-desk', key: 'sections' } as const
 const SINCE = { plugin: 'gh-desk', key: 'since' } as const
-// Commits a block lists before "Ещё N коммита".
+// Commits a block lists before "N more commits".
 const SHOW_COMMITS = 2
 
 // Block colours, as Helper Desk's cards; red and green stay for failure and success.
@@ -57,7 +57,7 @@ const GOOD = 'green'
 const BAD = 'red'
 const LIVE = 'blue'
 
-// found: a run of this watch has shown up, so the pane stops saying "жду запуск".
+// found: a run of this watch has shown up, so the pane stops saying "waiting for a run".
 type Watch = { since: number; until: number; found?: boolean }
 
 let home = ''
@@ -172,7 +172,7 @@ async function readToken($: EngineInterface): Promise<string | null> {
 }
 
 // Never let a token or an auth header reach the log.
-const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[скрыто]')
+const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[hidden]')
 
 type GhResult = { status: number; data: any | null }
 
@@ -186,7 +186,7 @@ const FETCH_TIMEOUT_MS = 20_000
 async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhResult> {
   const t = await readToken($)
   if (!t) {
-    await setProblem($, 'Нет токена GitHub: задайте GITHUB_TOKEN или подключите MCP-сервер github с токеном')
+    await setProblem($, 'No GitHub token: set GITHUB_TOKEN, or connect the github MCP server with a token')
     return { status: 0, data: null }
   }
   const now = await $.clock.now()
@@ -216,7 +216,7 @@ async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhR
   const status = res.status
   if (status === 401) {
     token = null
-    await setProblem($, 'GitHub отклонил токен (401)')
+    await setProblem($, 'GitHub rejected the token (401)')
     return { status, data: null }
   }
   if (status === 429 || (status === 403 && res.headers['x-ratelimit-remaining'] === '0')) {
@@ -224,12 +224,12 @@ async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhR
     const retry = Number(res.headers['retry-after'] ?? 0) * 1000
     rateUntil = Math.max(reset, now + (retry || 60_000))
     const at = new Date(rateUntil)
-    await setProblem($, `GitHub ограничил число запросов, продолжу в ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`)
+    await setProblem($, `GitHub rate limit reached, resuming at ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`)
     return { status: 429, data: null }
   }
   if (!res.ok) {
     await log($, `GET ${path}: ${status}`)
-    if (status === 404 && !quiet) await setProblem($, `Нет доступа к ${path.split('/').slice(2, 4).join('/')} (404)`)
+    if (status === 404 && !quiet) await setProblem($, `No access to ${path.split('/').slice(2, 4).join('/')} (404)`)
     return { status, data: null }
   }
   let data: any
@@ -250,7 +250,7 @@ async function gh($: EngineInterface, path: string, quiet = false): Promise<any 
 // --- Commits and pull requests -------------------------------------------------------
 
 const commitDetails = new Map<string, { files: number; additions: number; deletions: number; names: string[]; fileList: GhFile[] }>()
-// Files a card lists before "Ещё N файлов"; GitHub sends up to 300, the pane keeps 50.
+// Files a card lists before "N more files"; GitHub sends up to 300, the pane keeps 50.
 const SHOW_FILES = 3
 const KEEP_FILES = 50
 const pullFiles = new Map<string, number>()
@@ -374,7 +374,7 @@ async function refreshRepos($: EngineInterface, only?: string) {
         void log($, `repo ${repo}: ${String(err)}`)
         return null
       })
-      // "Скрыть" while GitHub answered: do not bring the block back.
+      // "Hide" while GitHub answered: do not bring the block back.
       if (!info || !known.includes(repo)) continue
       const { value: cur = [] } = await $.state.get(REPOS)
       const next = [info, ...cur.filter(r => r.repo !== repo && known.includes(r.repo))]
@@ -422,25 +422,21 @@ async function follow($: EngineInterface, repo: string) {
 
 function ago(now: number, at: number) {
   const s = Math.max(0, Math.round((now - at) / 1000))
-  if (s < 60) return 'только что'
+  if (s < 60) return 'just now'
   const m = Math.floor(s / 60)
-  if (m < 60) return `${m} мин назад`
+  if (m < 60) return `${m} min ago`
   const h = Math.floor(m / 60)
-  if (h < 24) return `${h} ч назад`
+  if (h < 24) return `${h} h ago`
   const d = Math.floor(h / 24)
-  return d === 1 ? 'вчера' : `${d} дн назад`
+  return d === 1 ? 'yesterday' : `${d} days ago`
 }
 
-// Russian plural: 1 файл, 2 файла, 5 файлов, 21 файл.
-function plural(n: number, one: string, few: string, many: string) {
-  const a = n % 10
-  const b = n % 100
-  if (a === 1 && b !== 11) return `${n} ${one}`
-  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return `${n} ${few}`
-  return `${n} ${many}`
+// 1 file, 2 files.
+function plural(n: number, one: string, many: string) {
+  return `${n} ${n === 1 ? one : many}`
 }
 
-const filesWord = (n: number) => plural(n, 'файл', 'файла', 'файлов')
+const filesWord = (n: number) => plural(n, 'file', 'files')
 
 async function setProblem($: EngineInterface, text: string | null) {
   const { value } = await $.state.get(PROBLEM)
@@ -486,7 +482,7 @@ const runOf = (r: any, repo: string, old?: GhRun): GhRun => ({
 
 async function publish($: EngineInterface) {
   await $.state.set(RUNS, runs)
-  // Only repositories still waiting for their first run: the pane and band say "жду запуск" for these.
+  // Only repositories still waiting for their first run: the pane and band say "waiting for a run" for these.
   await $.state.set(WATCHING, [...watches].filter(([, w]) => !w.found).map(([repo]) => repo))
   await $.state.set(CLOCK, { now: await $.clock.now() })
   syncTimers($)
@@ -515,10 +511,10 @@ function syncTimers($: EngineInterface) {
 function finishText(r: GhRun) {
   const time = clockTime(r.endedAt - r.startedAt)
   const who = `${short(r.repo)} · ${r.name}`
-  if (r.conclusion === 'success') return `✓ ${who}: готово за ${time}`
-  if (r.conclusion === 'cancelled') return `■ ${who}: отменён`
+  if (r.conclusion === 'success') return `✓ ${who}: done in ${time}`
+  if (r.conclusion === 'cancelled') return `■ ${who}: cancelled`
   const failed = r.jobs.flatMap(j => j.steps).find(s => s.conclusion === 'failure')
-  return `✗ ${who}: ошибка${failed ? ` на шаге «${failed.name}»` : ''}`
+  return `✗ ${who}: failed${failed ? ` at step "${failed.name}"` : ''}`
 }
 
 async function poll($: EngineInterface) {
@@ -549,7 +545,7 @@ async function pollRepo($: EngineInterface, repo: string) {
     if (status === 404) {
       await forget($, repo)
       try {
-        $.ui.toast(`Репозиторий ${repo} не найден на GitHub (или у токена нет к нему доступа)`)
+        $.ui.toast(`Repository ${repo} not found on GitHub (or the token cannot read it)`)
       } catch {
         // The toast is only a hint.
       }
@@ -561,7 +557,7 @@ async function pollRepo($: EngineInterface, repo: string) {
   for (const r of list) {
     const id = Number(r.id)
     listed.add(id)
-    // "Скрыть" while this poll waited on GitHub: leave the repository alone.
+    // "Hide" while this poll waited on GitHub: leave the repository alone.
     const w = watches.get(repo)
     if (!w && !runs.some(x => x.repo === repo && isLive(x.status))) return
     const old = runs.find(x => x.id === id)
@@ -869,15 +865,15 @@ export const register: Register = on => {
     const repo = arg ? await resolveRepo($, arg) : null
     if (repo) {
       await setProblem($, null)
-      // Only show the repository: nothing was started, so no "жду запуск".
+      // Only show the repository: nothing was started, so no "waiting for a run".
       await sessionChanged($)
       await log($, `show ${repo} (/github)`)
       await follow($, known.find(k => k.toLowerCase() === repo.toLowerCase()) ?? repo)
       await publish($)
     } else void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
     await $.ui.open({ id: PANE, title: TITLE })
-    if (arg && !repo) return { text: `Не нашёл на GitHub репозиторий «${arg}». Напишите owner/name, например octocat/hello-world.` }
-    return { text: repo ? `Слежу за ${repo}.` : 'Панель GitHub открыта.' }
+    if (arg && !repo) return { text: `No repository "${arg}" found on GitHub. Use owner/name, e.g. octocat/hello-world.` }
+    return { text: repo ? `Showing ${repo}.` : 'GitHub pane opened.' }
   })
 
   on('tool.call', async ($, e, next) => {
@@ -921,7 +917,7 @@ export const register: Register = on => {
     const { value: rawRuns = [] } = await $.state.get(RUNS)
     const list = normRuns(rawRuns)
     const { value: tick = { now: 0 } } = await $.state.get(CLOCK)
-    // The 1 s ticker runs only while a run is live: "3 мин назад" must not freeze after.
+    // The 1 s ticker runs only while a run is live: "3 min ago" must not freeze after.
     const clk = { now: Math.max(tick.now, Date.now()) }
     const { value: watching = [] } = await $.state.get(WATCHING)
     const { value: open = [] } = await $.state.get(OPEN)
@@ -984,13 +980,13 @@ export const register: Register = on => {
       const failed = r.jobs.flatMap(j => j.steps).find(s => s.conclusion === 'failure')
       const lead = isRunLive
         ? r.status === 'in_progress'
-          ? `Шаг ${Math.min(d + 1, total || 1)} из ${total || '?'}`
-          : 'В очереди'
+          ? `Step ${Math.min(d + 1, total || 1)} of ${total || '?'}`
+          : 'Queued'
         : r.conclusion === 'success'
-          ? `Готово · ${plural(total, 'шаг', 'шага', 'шагов')}`
+          ? `Done · ${plural(total, 'step', 'steps')}`
           : r.conclusion === 'cancelled'
-            ? 'Отменён'
-            : `Ошибка${failed ? ` · ${failed.name}` : ''}`
+            ? 'Cancelled'
+            : `Failed${failed ? ` · ${failed.name}` : ''}`
       return (
         <Box key={`run-${r.id}`} flexDirection="column" width={bw} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
           <Box flexDirection="row" justifyContent="space-between" width={cw}>
@@ -1013,7 +1009,7 @@ export const register: Register = on => {
             {cut(lead, cw)}
           </Text>
           {total > 0 ? (
-            <Progress key={`p-${r.id}`} label={`${r.name}: ${d} из ${total} шагов`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive ? hue : color} />
+            <Progress key={`p-${r.id}`} label={`${r.name}: ${d} of ${total} steps`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive ? hue : color} />
           ) : null}
           {isOpen
             ? r.jobs.map(j => (
@@ -1031,14 +1027,14 @@ export const register: Register = on => {
             {!isRunLive ? (
               <Button
                 key={`toggle-${r.id}`}
-                label={isOpen ? 'Скрыть шаги' : 'Шаги'}
+                label={isOpen ? 'Hide steps' : 'Steps'}
                 onPress={async () => {
                   const { value: cur = [] } = await $.state.get(OPEN)
                   await $.state.set(OPEN, cur.includes(r.id) ? cur.filter(x => x !== r.id) : [...cur, r.id])
                 }}
               />
             ) : null}
-            {r.url ? <Link key={`link-${r.id}`} href={r.url} label="Открыть на GitHub" /> : null}
+            {r.url ? <Link key={`link-${r.id}`} href={r.url} label="Open on GitHub" /> : null}
           </Box>
         </Box>
       )
@@ -1108,22 +1104,22 @@ export const register: Register = on => {
             {files.length > SHOW_FILES ? (
               <Button
                 key={`more-${repo}-${c.sha}`}
-                label={isOpen ? 'Свернуть' : `Ещё ${filesWord(files.length - SHOW_FILES)}`}
+                label={isOpen ? 'Collapse' : `${filesWord(files.length - SHOW_FILES)} more`}
                 onPress={async () => {
                   const { value: cur = [] } = await $.state.get(OPEN_COMMITS)
                   await $.state.set(OPEN_COMMITS, cur.includes(openKey) ? cur.filter(x => x !== openKey) : [...cur, openKey])
                 }}
               />
             ) : null}
-            {c.url ? <Link key={`cl-${c.sha}`} href={c.url} label="Открыть коммит" /> : null}
+            {c.url ? <Link key={`cl-${c.sha}`} href={c.url} label="Open commit" /> : null}
           </Box>
-          {isOpen && c.files > files.length ? <Text dimColor>{`ещё ${filesWord(c.files - files.length)} на GitHub`}</Text> : null}
+          {isOpen && c.files > files.length ? <Text dimColor>{`${filesWord(c.files - files.length)} more on GitHub`}</Text> : null}
         </Box>
       )
     }
 
     const pullCard = (repo: string, p: GhPull, hue: string) => {
-      const mark = p.checks === 'ok' ? '✓ проверки' : p.checks === 'fail' ? '✗ проверки' : p.checks === 'running' ? '● проверки' : ''
+      const mark = p.checks === 'ok' ? '✓ checks' : p.checks === 'fail' ? '✗ checks' : p.checks === 'running' ? '● checks' : ''
       const color = p.checks === 'fail' ? BAD : p.checks === 'none' ? undefined : hue
       const meta = [`${p.head} → ${p.base}`, p.files >= 0 ? filesWord(p.files) : '', ago(clk.now, p.at)].filter(Boolean).join(' · ')
       return (
@@ -1139,7 +1135,7 @@ export const register: Register = on => {
           <Text dimColor wrap="truncate-end">
             {cut(meta, cw)}
           </Text>
-          {p.url ? <Link key={`pl-${p.number}`} href={p.url} label="Открыть PR" /> : null}
+          {p.url ? <Link key={`pl-${p.number}`} href={p.url} label="Open PR" /> : null}
         </Box>
       )
     }
@@ -1163,7 +1159,7 @@ export const register: Register = on => {
           ? `● ${head.name} · ${clockTime(Math.max(clk.now, head.startedAt) - head.startedAt)}`
           : `${markOf(head.status, head.conclusion)} ${head.name} · ${ago(clk.now, head.endedAt || head.startedAt)}`
         : isWaiting
-          ? '○ жду запуск…'
+          ? '○ waiting for a run…'
           : ''
       const statusColor = head ? tintOf(head.status, head.conclusion, hue) : hue
       const last = info?.commits[0]
@@ -1185,11 +1181,11 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="row" gap={1} marginTop={1}>
             {tab(`Actions ${repoRuns.length}`, showActions, 'actions')}
-            {tab(`Коммиты ${info?.commits.length ?? 0}`, showCommits, 'commits')}
+            {tab(`Commits ${info?.commits.length ?? 0}`, showCommits, 'commits')}
             {tab(pullsLabel, showPulls, 'pulls')}
             <Button
               key={`forget-${repo}`}
-              label="Скрыть"
+              label="Hide"
               onPress={async () => {
                 runs = runs.filter(x => x.repo !== repo)
                 await forget($, repo)
@@ -1198,27 +1194,27 @@ export const register: Register = on => {
           </Box>
           {!showActions && !showCommits && !showPulls && last ? (
             <Text dimColor wrap="truncate-end">
-              {cut(`Последний коммит: ${last.title} · ${last.sha} · ${ago(clk.now, last.at)}`, bw)}
+              {cut(`Last commit: ${last.title} · ${last.sha} · ${ago(clk.now, last.at)}`, bw)}
             </Text>
           ) : null}
           {showActions ? (
             <Box key={`a-${repo}`} flexDirection="column" width={bw} marginTop={1}>
-              {repoRuns.length === 0 ? <Text dimColor>{isWaiting ? 'Жду запуск…' : 'Запусков пока нет.'}</Text> : null}
+              {repoRuns.length === 0 ? <Text dimColor>{isWaiting ? 'Waiting for a run…' : 'No runs yet.'}</Text> : null}
               {repoRuns.map(r => runCard(r, hue))}
             </Box>
           ) : null}
           {showCommits ? (
             <Box key={`cm-${repo}`} flexDirection="column" width={bw} marginTop={1}>
               <Box flexDirection="row" justifyContent="space-between" width={bw}>
-                <Text dimColor>{info ? `Коммиты · ${info.branch}` : 'Коммиты загружаются…'}</Text>
-                {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch}`} label="Все коммиты" /> : null}
+                <Text dimColor>{info ? `Commits · ${info.branch}` : 'Loading commits…'}</Text>
+                {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch}`} label="All commits" /> : null}
               </Box>
-              {info && info.commits.length === 0 ? <Text dimColor>В этой переписке коммитов не было.</Text> : null}
+              {info && info.commits.length === 0 ? <Text dimColor>No commits in this chat yet.</Text> : null}
               {commits.map(c => commitCard(repo, c, hue))}
               {info && info.commits.length > SHOW_COMMITS ? (
                 <Button
                   key={`morec-${repo}`}
-                  label={showAll ? 'Свернуть' : `Ещё ${plural(info.commits.length - SHOW_COMMITS, 'коммит', 'коммита', 'коммитов')}`}
+                  label={showAll ? 'Collapse' : `${plural(info.commits.length - SHOW_COMMITS, 'more commit', 'more commits')}`}
                   onPress={toggle(repo, 'more', showAll)}
                 />
               ) : null}
@@ -1226,13 +1222,13 @@ export const register: Register = on => {
           ) : null}
           {showPulls ? (
             <Box key={`pr-${repo}`} flexDirection="column" width={bw} marginTop={1}>
-              {!info ? <Text dimColor>PR загружаются…</Text> : null}
+              {!info ? <Text dimColor>Loading pull requests…</Text> : null}
               {info?.pullsDenied ? (
                 <Text dimColor wrap="wrap">
-                  Нет доступа: токену GitHub нужно право Pull requests (чтение).
+                  No access: the GitHub token needs the Pull requests (read) permission.
                 </Text>
               ) : info && info.pulls.length === 0 ? (
-                <Text dimColor>Открытых PR нет.</Text>
+                <Text dimColor>No pull requests in this chat yet.</Text>
               ) : null}
               {info && !info.pullsDenied ? info.pulls.map(p => pullCard(repo, p, hue)) : null}
             </Box>
@@ -1245,7 +1241,7 @@ export const register: Register = on => {
       <Box flexDirection="column" width={width}>
         <Box flexDirection="row" justifyContent="space-between" width={width} marginBottom={1}>
           <Text bold>GitHub</Text>
-          <Text dimColor>{`${plural(repos.length, 'репозиторий', 'репозитория', 'репозиториев')}${liveCount ? ` · идёт ${liveCount}` : ''}`}</Text>
+          <Text dimColor>{`${plural(repos.length, 'repository', 'repositories')}${liveCount ? ` · ${liveCount} running` : ''}`}</Text>
         </Box>
         {problem ? (
           <Text color={BAD} wrap="wrap">
@@ -1254,7 +1250,7 @@ export const register: Register = on => {
         ) : null}
         {repos.length === 0 ? (
           <Text dimColor wrap="wrap">
-            Пока пусто. После git push или запуска workflow здесь появится блок репозитория. Открыть вручную: /github owner/repo
+            Nothing yet. After a git push or a workflow run, a block for the repository shows up here. To open one by hand: /github owner/repo
           </Text>
         ) : null}
         {repos.map((repo, i) => block(repo, i))}
@@ -1267,7 +1263,7 @@ export const register: Register = on => {
     const { value: rawRuns = [] } = await $.state.get(RUNS)
     const list = normRuns(rawRuns)
     const { value: tick = { now: 0 } } = await $.state.get(CLOCK)
-    // The 1 s ticker runs only while a run is live: "3 мин назад" must not freeze after.
+    // The 1 s ticker runs only while a run is live: "3 min ago" must not freeze after.
     const clk = { now: Math.max(tick.now, Date.now()) }
     const { value: watching = [] } = await $.state.get(WATCHING)
     // Live runs first: a newer finished run must not hide one still going.
@@ -1284,16 +1280,16 @@ export const register: Register = on => {
     if (r) {
       const { done: d, total } = stepCount(r)
       const time = clockTime((isLive(r.status) ? Math.max(clk.now, r.startedAt) : r.endedAt) - r.startedAt)
-      const what = isLive(r.status) ? (total ? `${d}/${total} шагов` : 'в очереди') : r.conclusion === 'success' ? 'готово' : r.conclusion === 'cancelled' ? 'отменён' : 'ошибка'
+      const what = isLive(r.status) ? (total ? `${d}/${total} steps` : 'queued') : r.conclusion === 'success' ? 'done' : r.conclusion === 'cancelled' ? 'cancelled' : 'failed'
       text = `${markOf(r.status, r.conclusion)} ${short(r.repo)} · ${r.name} · ${what} · ${time}`
-      if (shown.length > 1) text += ` · ещё ${shown.length - 1}`
+      if (shown.length > 1) text += ` · ${shown.length - 1} more`
       // The block's colour, from the same set of repositories the pane draws.
       const { value: knownList = [] } = await $.state.get(KNOWN)
       const { value: infos = [] } = await $.state.get(REPOS)
       const all = [...new Set([...list.map(x => x.repo), ...watching, ...knownList, ...infos.map(x => x.repo)])]
       color = tintOf(r.status, r.conclusion, huesFor(all).get(r.repo) ?? LIVE)
     } else {
-      text = `○ ${short(waiting[0]!)} · жду запуск GitHub Actions…`
+      text = `○ ${short(waiting[0]!)} · waiting for a GitHub Actions run…`
     }
     return (
       <Box flexDirection="row" justifyContent="space-between" width={width}>
@@ -1302,7 +1298,7 @@ export const register: Register = on => {
             {cut(text, width - 10)}
           </Text>
         </Box>
-        <Button key="open" label="Панель" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+        <Button key="open" label="Pane" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
       </Box>
     )
   })

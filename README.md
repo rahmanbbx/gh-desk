@@ -1,53 +1,51 @@
-# GitHub Desk для Claude Code
+# GitHub Desk for Claude Code
 
-Мод для Claude Code. Когда Claude делает `git push` или запускает workflow, сбоку открывается панель «GitHub», как панель агентов. В ней видно, что происходит на GitHub прямо сейчас.
+A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" pane opens beside the chat, much like the pane that shows running agents. It shows what is happening on GitHub right now.
 
-- У каждого репозитория свой блок и свой цвет.
-- Раздел Actions: запуски workflow, их jobs и шаги с отметками ✓ ● ○ ✗, время и полоса прогресса. Когда запуск закончится, придёт уведомление: готово или ошибка с названием шага.
-- Раздел «Коммиты»: коммиты, сделанные в этой переписке, с изменёнными файлами (A, M, D, R) и числом строк.
-- Раздел PR: pull request'ы, открытые или обновлённые в этой переписке.
-- Над полем ввода строка с текущим запуском.
+- Each repository gets its own block in its own colour.
+- Actions: workflow runs with their jobs and steps (✓ ● ○ ✗), times and a progress bar. When a run ends, a toast says whether it passed or which step failed.
+- Commits: the commits made during this chat, with the files they changed (A, M, D, R) and line counts.
+- Pull requests: the ones opened or updated during this chat.
+- A row above the prompt shows the run in progress.
 
-Мод показывает только то, что происходит в текущей переписке. Старые запуски и коммиты в панель не попадают.
+The pane covers the current chat only, so older runs and commits stay out of it.
 
-## Установка
+## Install
 
-В терминале:
+From a terminal:
 
 ```
 claude plugin install gh-desk --marketplace rahmanbbx/gh-desk
 ```
 
-Или в сессии Claude Code в терминале:
+Or at the prompt of a Claude Code session in a terminal:
 
 ```
 /plugin install gh-desk --marketplace rahmanbbx/gh-desk
 ```
 
-В приложении Claude (вкладка Code): кнопка «+» у поля ввода, затем Plugins, Add marketplace, `rahmanbbx/gh-desk`, затем Add plugin.
+In the Claude desktop app (Code tab): click + next to the prompt box, then Plugins, Add marketplace, enter `rahmanbbx/gh-desk`, then Add plugin.
 
-Потом `/reload-plugins` или новая сессия.
+Then run `/reload-plugins` or start a new session.
 
-## Токен GitHub
+## GitHub token
 
-Мод читает GitHub REST API (`api.github.com`), ему нужен токен. Он ищет его в таком порядке:
+The mod reads the GitHub REST API (`api.github.com`) and needs a token. It looks in this order:
 
-1. Переменная окружения `GITHUB_TOKEN` или `GH_TOKEN`.
-2. Заголовок `Authorization` MCP-сервера `github` в `~/.claude.json`, если он подключён.
+1. The `GITHUB_TOKEN` or `GH_TOKEN` environment variable.
+2. The `Authorization` header of the `github` MCP server in `~/.claude.json`, if that server is set up.
 
-Подойдёт fine-grained token с правами на чтение Actions, Contents и Metadata. Для списка PR нужно ещё право Pull requests. Токен хранится только в памяти и никуда не записывается.
+A fine-grained token with read access to Actions, Contents and Metadata is enough. The pull request list also needs Pull requests (read). The token is kept in memory only and is never written anywhere.
 
-## Как пользоваться
+## Usage
 
-- Ничего делать не нужно: панель открывается сама после `git push` (в Bash или PowerShell), запуска workflow через API (`.../dispatches`, re-run, `gh workflow run`) или записи в репозиторий через MCP `github`.
-- `/github` открывает панель, `/github owner/repo` показывает репозиторий. Можно писать просто имя: `/github my-app`, владелец подставится из токена.
-- У Claude есть инструмент `mcp__gh-desk__watch`: он вызывает его, когда запускает workflow другим способом.
-- Кнопки «Actions», «Коммиты» и «PR» в блоке открывают и сворачивают разделы, «Скрыть» убирает блок.
+- The pane opens by itself after a `git push` (in Bash or PowerShell), a workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`), or a write to a repository through the `github` MCP server.
+- `/github` opens the pane. `/github owner/repo` shows a repository. A bare name works too (`/github my-app`): the owner is taken from the token.
+- Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way.
+- The Actions, Commits and PR buttons in a block open and close those sections. Hide removes the block.
 
-Журнал мода: `~/.claude/mods-logs/gh-desk.log`.
+The mod's log is `~/.claude/mods-logs/gh-desk.log`.
 
-## English
+## License
 
-A Claude Code mod. After `git push` or a workflow dispatch it opens a "GitHub" side pane with the GitHub Actions runs (jobs, steps, status), the commits and the pull requests of the current chat, one coloured block per repository, plus a row above the prompt and a toast when a run ends. Install with `claude plugin install gh-desk --marketplace rahmanbbx/gh-desk`. It reads a token from `GITHUB_TOKEN`, `GH_TOKEN`, or the github MCP server's header in `~/.claude.json`. The interface is in Russian.
-
-MIT License.
+MIT

@@ -9,7 +9,7 @@ const RUN = {
   event: 'workflow_dispatch',
   branch: 'main',
   sha: '6ca23a2',
-  title: '🚀 tg_notify: итог скрапинга',
+  title: '🚀 notify: scrape summary',
   status: 'in_progress',
   conclusion: null,
   url: 'https://github.com/octo/app/actions/runs/1',
@@ -39,7 +39,7 @@ const INFO = {
   commits: [
     {
       sha: '6ca23a2',
-      title: 'tg_notify: итог скрапинга простыми словами',
+      title: 'notify: scrape summary in plain words',
       author: 'Octo',
       at: NOW - 120_000,
       url: 'https://github.com/octo/app/commit/6ca23a2',
@@ -91,7 +91,7 @@ test('the pane draws a block per repository on every surface', async ($, on) => 
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /2 репозитория/ }))?.text).toContain('2 репозитория')
+    expect((await ui.find({ type: 'Text', text: /2 repositories/ }))?.text).toContain('2 repositories')
     expect(await ui.find({ type: 'Text', text: /app/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Run scrapers/ })).toBeTruthy()
     await ui.unmount()
