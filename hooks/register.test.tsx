@@ -107,7 +107,7 @@ test('a narrow pane still draws', async ($, on) => {
 
 // The engine beneath the mod for a push: a git remote, a token file, GitHub answering.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean }) => {
+const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean; noRemote?: boolean; pushOut?: unknown }) => {
   on('session.start', (_: unknown, e: unknown) => ({ cwd: (e as { cwd: string }).cwd }))
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
@@ -121,6 +121,7 @@ const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; 
   })
   on('process.run', (_: unknown, e: unknown) => {
     seen.runs.push(JSON.stringify(e))
+    if (seen.noRemote) return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } }
     return { value: { exitCode: 0, stdout: 'https://github.com/octo/app.git\n', stderr: '' } }
   })
   on('fs.exists', () => ({ value: false }))
@@ -138,9 +139,28 @@ const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; 
       : { default_branch: 'main', full_name: 'octo/app', workflow_runs: seen.withRun ? [run] : [] }
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(body) } }
   })
-  on('tool.call', () => ({ result: {} }))
+  on('tool.call', () => ({ result: seen.pushOut ?? {} }))
   return clock
 }
+
+test('a push with no cd, from a chat whose root is not a repository, is read from its output', async ($, on) => {
+  const pushOut = { stdout: 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main\nexit=0', stderr: '' }
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'PowerShell', command: 'git fetch origin; git push origin main 2>&1 | ForEach-Object { "$_" }' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (git push)'))).toBe(true)
+  expect(seen.logs.some(l => l.includes('no repo for'))).toBe(false)
+  expect(seen.opens).toBeGreaterThan(0)
+})
+
+test('an ssh push names its repository too', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'To git@github.com:octo/site.git\n * [new branch] x -> x' }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'git push -u origin x' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (git push)'))).toBe(true)
+})
 
 test('a git push starts watching its repository and opens the pane', async ($, on) => {
   const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[] }

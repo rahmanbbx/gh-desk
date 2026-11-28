@@ -734,6 +734,15 @@ function repoInText(text: string): string | null {
   return m ? m[1]! : null
 }
 
+// git push names the remote it reached: "To https://github.com/owner/name.git" (or git@github.com:owner/name).
+// This is the surest answer: it holds when the command has no cd and the chat's root is not the repository.
+function repoOfPushOutput(result: unknown): string | null {
+  if (result === undefined || result === null) return null
+  const text = typeof result === 'string' ? result : JSON.stringify(result)
+  const m = /(?:^|[\s"']|\\[nr])To\s+(?:https?:\/\/(?:[^@\s/]+@)?|ssh:\/\/git@|git@)github\.com[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=\s|\\[nr]|["'`]|$)/.exec(text)
+  return m ? m[1]! : null
+}
+
 // The command with every quoted span turned into Q's of the same length: "git push"
 // inside a message or an echo is not a push, and a quoted path stays one token whose
 // place still matches the original text.
@@ -897,7 +906,10 @@ export const register: Register = on => {
         const push = at >= 0
         // A rejected push or a failed dispatch started nothing on GitHub.
         if ((push || isDispatch(cmd)) && ran.isError !== true) {
-          const repo = (push ? null : repoInText(cmd)) ?? (await repoOfDir($, dirOf(cmd, at))) ?? repoInText(cmd)
+          const repo =
+            (push ? repoOfPushOutput(ran.result) : repoInText(cmd)) ??
+            (await repoOfDir($, dirOf(cmd, at))) ??
+            repoInText(cmd)
           if (repo) await watch($, repo, push ? 'git push' : 'dispatch')
           else await log($, `no repo for a ${push ? 'push' : 'dispatch'} (${cmd.length} chars)`)
         }
