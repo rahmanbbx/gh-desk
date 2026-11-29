@@ -1,6 +1,6 @@
 {
   "name": "gh-desk",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "GitHub Desk: after git push or a workflow run, a side pane shows the GitHub Actions runs (jobs, steps, status), the commits and the pull requests of this chat, one coloured block per repository, and a row above the prompt",
   "author": {
     "name": "rahmanbbx",

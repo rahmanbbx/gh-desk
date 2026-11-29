@@ -107,7 +107,7 @@ test('a narrow pane still draws', async ($, on) => {
 
 // The engine beneath the mod for a push: a git remote, a token file, GitHub answering.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean; noRemote?: boolean; pushOut?: unknown; failGitHub?: boolean }) => {
+const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; logs: string[]; withRun?: boolean; noRemote?: boolean; pushOut?: unknown; failGitHub?: boolean; git?: Record<string, string> }) => {
   on('session.start', (_: unknown, e: unknown) => ({ cwd: (e as { cwd: string }).cwd }))
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
@@ -125,11 +125,40 @@ const engine = (on: any, seen: { runs: string[]; opens: number; urls: string[]; 
     return { value: { exitCode: 0, stdout: 'https://github.com/octo/app.git\n', stderr: '' } }
   })
   on('fs.exists', () => ({ value: false }))
+  // A small file tree for git's own files: seen.git maps a path to its text.
+  const isDir = (p: string) => Object.keys(seen.git ?? {}).some(f => f.startsWith(`${p}/`))
+  on('fs.stat', (_: unknown, e: unknown) => {
+    const p = (e as { path: string }).path.replace(/\\/g, '/')
+    const text = seen.git?.[p]
+    if (text !== undefined) return { value: { kind: 'file', size: text.length, mtimeMs: text.length, isLink: false } }
+    if (isDir(p)) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } }
+    throw new Error('ENOENT')
+  })
+  on('fs.list', (_: unknown, e: unknown) => {
+    const p = (e as { path: string }).path.replace(/\\/g, '/')
+    if (!isDir(p)) throw new Error('ENOENT')
+    const names = new Set(Object.keys(seen.git ?? {}).filter(f => f.startsWith(`${p}/`)).map(f => f.slice(p.length + 1).split('/')[0]!))
+    return {
+      value: [...names].map(name => {
+        const text = seen.git?.[`${p}/${name}`]
+        return text === undefined
+          ? { name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false }
+          : { name, kind: 'file', size: text.length, mtimeMs: text.length, isLink: false }
+      }),
+    }
+  })
   on('fs.write', (_: unknown, e: unknown) => {
     seen.logs.push(JSON.stringify(e).slice(-200))
     return { value: undefined }
   })
-  on('fs.read', () => ({ value: JSON.stringify({ mcpServers: { github: { headers: { Authorization: `Bearer ${['github', 'pat', 'X'.repeat(30)].join('_')}` } } } }) }))
+  on('fs.read', (_: unknown, e: unknown) => {
+    const { offset, length } = e as { offset?: number; length?: number }
+    const path = (e as { path: string }).path.replace(/\\/g, '/')
+    const text = seen.git?.[path]
+    if (text !== undefined) return { value: text.slice(offset ?? 0, length === undefined ? undefined : (offset ?? 0) + length) }
+    if (seen.git && !path.endsWith('.claude.json')) throw new Error('ENOENT')
+    return { value: JSON.stringify({ mcpServers: { github: { headers: { Authorization: `Bearer ${['github', 'pat', 'X'.repeat(30)].join('_')}` } } } }) }
+  })
   on('http.fetch', (_: unknown, e: unknown) => {
     seen.urls.push(String((e as { url?: string }).url ?? JSON.stringify(e)))
     const url = String((e as { url?: string }).url ?? '')
@@ -278,4 +307,83 @@ test('the band shows the live run first', async ($, on) => {
   } as never)
   expect((await ui.find({ type: 'Text', text: /app/ }))?.text).toContain('scrape')
   await ui.unmount()
+})
+
+const REMOTE = '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/octo/site.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+const reflogLine = (at: number, msg: string) => `${'a'.repeat(40)} ${'b'.repeat(40)} Me <me@x> ${Math.floor(at / 1000)} +0400\t${msg}\n`
+
+test('a push made by a script is read from the output it printed', async ($, on) => {
+  const pushOut = { stdout: 'To https://github.com/octo/site.git\n   37846b8..5b191de  main -> main\nHEAD 5b191de', stderr: '' }
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'PowerShell', command: 'C:\\Python313\\python.exe C:\\skills\\qa.py push' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (push output)'))).toBe(true)
+})
+
+test('an old "To" line with no ref in it is not a push', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: 'see To https://github.com/octo/site.git for details' }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'cat notes.txt' })
+  expect(seen.logs.some(l => l.includes('watch '))).toBe(false)
+})
+
+test('a quiet push from a script is found in the git reflog, an earlier one is not', async ($, on) => {
+  const git: Record<string, string> = {
+    'C:/repo/.git/config': REMOTE,
+    'C:/repo/.git/logs/refs/remotes/origin/main': reflogLine(NOW - 3600_000, 'update by push'),
+  }
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: '', git }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await clock.advance(50)
+  await $.tool.call({ tool: 'Bash', command: 'python deploy.py' })
+  expect(seen.logs.some(l => l.includes('watch '))).toBe(false)
+  // A fetch writes the same file: not a push.
+  git['C:/repo/.git/logs/refs/remotes/origin/main'] += reflogLine(clock.now(), 'fetch: fast-forward')
+  await $.tool.call({ tool: 'Bash', command: 'python deploy.py' })
+  expect(seen.logs.some(l => l.includes('watch '))).toBe(false)
+  git['C:/repo/.git/logs/refs/remotes/origin/feat/x'] = reflogLine(clock.now(), 'update by push')
+  await $.tool.call({ tool: 'Bash', command: 'python deploy.py' })
+  expect(seen.logs.some(l => l.includes('watch octo/site (git ref)'))).toBe(true)
+  await clock.advance(3500)
+  expect(seen.urls.some(u => u.includes('/repos/octo/site/commits?sha=feat%2Fx'))).toBe(true)
+})
+
+test('a push from a worktree is found in the main repository reflog', async ($, on) => {
+  const git: Record<string, string> = {
+    'C:/repo/.git/config': REMOTE,
+    'C:/repo/.git/worktrees/wt/commondir': '../..\n',
+    'C:/wt/.git': 'gitdir: C:/repo/.git/worktrees/wt\n',
+    'C:/repo/.git/logs/refs/remotes/origin/main': reflogLine(NOW - 3600_000, 'update by push'),
+  }
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut: '', git }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/elsewhere', surface: 'desktop', isInteractive: true })
+  await clock.advance(50)
+  await $.tool.call({ tool: 'Read', file_path: 'C:/wt/lib/a.dart' } as never)
+  await clock.advance(50)
+  git['C:/repo/.git/logs/refs/remotes/origin/main'] += reflogLine(clock.now(), 'update by push')
+  // The timer looks too: a push from a background task.
+  await clock.advance(16_000)
+  expect(seen.logs.some(l => l.includes('watch octo/site (git ref)'))).toBe(true)
+})
+
+test('a branch made through GitHub MCP is watched', async ($, on) => {
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[] }
+  engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__github__create_branch', owner: 'octo', repo: 'site', branch: 'rel' } as never)
+  expect(seen.logs.some(l => l.includes('watch octo/site (create_branch)'))).toBe(true)
+})
+
+test('the branch at the very end of a shell result is read without the JSON after it', async ($, on) => {
+  const pushOut = { stdout: 'To https://github.com/octo/site.git\n * [new branch]      gh-desk-test -> gh-desk-test', stderr: '', interrupted: false }
+  const seen = { runs: [] as string[], opens: 0, urls: [] as string[], logs: [] as string[], noRemote: true, pushOut }
+  const clock = engine(on, seen)
+  await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'python push.py' })
+  await clock.advance(3500)
+  expect(seen.urls.some(u => u.includes('/repos/octo/site/commits?sha=gh-desk-test&'))).toBe(true)
 })

@@ -45,6 +45,8 @@ const TICK_MS = 1000
 const GRACE_MS = 150_000
 // A run created a little before the push still counts (clock drift, a quick dispatch).
 const SLACK_MS = 20_000
+// A push noticed late (a reflog line, a new commit) counts back at most this far.
+const LATE_MS = 10 * 60_000
 // The band keeps a finished run this long.
 const BAND_HOLD_MS = 60_000
 const KEEP_RUNS_PER_REPO = 6
@@ -280,6 +282,8 @@ const defaultBranch = new Map<string, string>()
 // The branch this chat last pushed to, per repository: its commits are the ones to show,
 // even when it is not the default branch.
 const pushedBranch = new Map<string, string>()
+// "owner/name@branch": the newest commit the last refresh saw there.
+const branchHead = new Map<string, string>()
 
 async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | null> {
   let main = defaultBranch.get(repo)
@@ -308,6 +312,18 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
   if (!lr.data && ![404, 409, 422].includes(lr.status)) return null
   if (lr.data) await setProblem($, null)
   const list = lr.data
+  // A new head on a followed branch since the last refresh: a push this chat did not see
+  // (another chat, a terminal, the web). Its runs started within the last refresh or so.
+  const head = Array.isArray(list) && list[0] ? String(list[0].sha ?? '') : ''
+  const headKey = `${repo}@${branch}`
+  const before = branchHead.get(headKey)
+  if (head) branchHead.set(headKey, head)
+  if (head && before && before !== head && !watches.has(repo)) {
+    const at = (await $.clock.now()) - INFO_MS - SLACK_MS
+    $.clock.after(0, () => {
+      void watch($, repo, 'new commit', null, at).catch(err => log($, `watch: ${String(err)}`))
+    })
+  }
   const commits: GhCommit[] = []
   // Only commits made since this chat began: what the person is doing now.
   const fresh = (Array.isArray(list) ? list : []).filter(
@@ -753,7 +769,9 @@ async function forget($: EngineInterface, repo: string) {
   syncInfoTimer($)
 }
 
-async function watch($: EngineInterface, given: string, why: string, branch?: string | null) {
+// since: when the push happened, for one noticed a little later (a git reflog line, a new
+// commit on the next refresh); a run created after it counts. Now when left out.
+async function watch($: EngineInterface, given: string, why: string, branch?: string | null, since?: number) {
   await sessionChanged($)
   // "Owner/App" from a remote and "owner/app" from GitHub: one block.
   const repo = known.find(k => k.toLowerCase() === given.toLowerCase()) ?? given
@@ -761,8 +779,9 @@ async function watch($: EngineInterface, given: string, why: string, branch?: st
   if (branch) pushedBranch.set(repo, branch)
   else if (branch === '') pushedBranch.delete(repo)
   const now = await $.clock.now()
+  const start = since && since < now ? Math.max(since, now - LATE_MS) : now
   const w = watches.get(repo)
-  watches.set(repo, { since: w ? Math.min(w.since, now) : now, until: now + GRACE_MS })
+  watches.set(repo, { since: w ? Math.min(w.since, start) : start, until: now + GRACE_MS })
   await log($, `watch ${repo} (${why})`)
   await follow($, repo)
   // Like Helper Desk: every push or workflow start brings the pane up, even after it was closed.
@@ -809,6 +828,11 @@ function repoOfPushOutput(result: unknown): string | null {
 // A tool result as plain text with real line breaks (a JSON result spells them \n).
 function outputText(result: unknown): string {
   if (result === undefined || result === null) return ''
+  // A shell result { stdout, stderr, ... }: its two streams, not the JSON around them.
+  const r = result as { stdout?: unknown; stderr?: unknown }
+  if (typeof result === 'object' && (typeof r.stdout === 'string' || typeof r.stderr === 'string')) {
+    return `${String(r.stdout ?? '')}\n${String(r.stderr ?? '')}`.replace(/\r/g, '')
+  }
   return (typeof result === 'string' ? result : JSON.stringify(result)).replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\r/g, '')
 }
 
@@ -818,8 +842,8 @@ function branchOfPushOutput(result: unknown): string | null {
   const text = outputText(result)
   for (const line of text.split('\n')) {
     if (/\[(?:new tag|deleted|rejected|remote rejected|up to date)\]/.test(line)) continue
-    const m = /^\s*[ +*!=-]?\s*(?:\[[^\]]+\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+(\S+)/.exec(line)
-    if (m) return m[1]!.replace(/["',}]+$/, '').replace(/^refs\/heads\//, '')
+    const m = /^\s*[ +*!=-]?\s*(?:\[[^\]]+\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+([^\s"]+)/.exec(line)
+    if (m) return m[1]!.replace(/[',}\\]+$/, '').replace(/^refs\/heads\//, '')
   }
   return null
 }
@@ -870,6 +894,197 @@ async function repoOfDir($: EngineInterface, dir: string | null): Promise<string
   const out = await $.process.run(['git', '-C', cwd, 'remote', 'get-url', 'origin']).catch(() => null)
   if (!out || out.exitCode !== 0) return null
   return repoInText(String(out.stdout).trim())
+}
+
+// Push output from anything (a script, a wrapper, a quoted git.exe): a GitHub "To" line and
+// a ref it updated. The command text need not say git push.
+const PUSHED_REF_RE = /(?:^|\n)\s*[ +*!=-]?\s*(?:\[new (?:branch|tag|reference)\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+\S+/
+const looksPushed = (result: unknown) => repoOfPushOutput(result) !== null && PUSHED_REF_RE.test(outputText(result))
+
+// --- Pushes git itself recorded ----------------------------------------------------
+// After a push to a named remote git appends "update by push" to
+// <common dir>/logs/refs/remotes/<remote>/<branch>, however the push was started: a script
+// that hides its output, -q, a worktree, a background task. The mod looks there after each
+// shell command, at the end of a turn and every REFS_MS, with file reads only.
+
+type RefLog = { size: number; mtimeMs: number }
+type GitDir = { path: string; since: number; logs: Map<string, RefLog> }
+// By common dir, lower case: C:/x and c:/x are one repository.
+const gitDirs = new Map<string, GitDir>()
+// A folder and the common dir of the repository holding it ('' when none).
+const dirRepo = new Map<string, string>()
+const MAX_GIT_DIRS = 40
+const REFS_MS = 15_000
+let refsTimer: { cancel: () => void } | null = null
+let checkingRefs = false
+
+const slashed = (p: string) => p.replace(/\\/g, '/').replace(/(?<=.)\/+$/, '')
+const isAbs = (p: string) => /^(?:[A-Za-z]:|\/)/.test(p)
+function normPath(p: string) {
+  const out: string[] = []
+  for (const part of slashed(p).split('/')) {
+    if (part === '..' && out.length > 1) out.pop()
+    else if (part !== '.') out.push(part)
+  }
+  return out.join('/')
+}
+
+// The common dir of the repository that holds `dir`: its .git folder, or for a worktree the
+// folder its .git file points at (gitdir: <repo>/.git/worktrees/x, then that one's commondir).
+async function commonDirOf($: EngineInterface, dir: string): Promise<string> {
+  const walked: string[] = []
+  let found = ''
+  for (let d = normPath(dir); d; ) {
+    const hit = dirRepo.get(d.toLowerCase())
+    if (hit !== undefined) {
+      found = hit
+      break
+    }
+    walked.push(d.toLowerCase())
+    const dotgit = `${d}/.git`
+    const st = await $.fs.stat(dotgit).catch(() => null)
+    if (st?.kind === 'dir') {
+      found = dotgit
+      break
+    }
+    if (st?.kind === 'file') {
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(await $.fs.read(dotgit).catch(() => '')))
+      if (m) {
+        const gd = isAbs(m[1]!) ? normPath(m[1]!) : normPath(`${d}/${m[1]}`)
+        const cd = String(await $.fs.read(`${gd}/commondir`).catch(() => '')).trim()
+        found = cd ? (isAbs(cd) ? normPath(cd) : normPath(`${gd}/${cd}`)) : gd
+      }
+      break
+    }
+    const up = d.replace(/\/[^/]*$/, '')
+    if (!up || up === d) break
+    d = up
+  }
+  for (const w of walked) dirRepo.set(w, found)
+  return found
+}
+
+async function refLogs($: EngineInterface, common: string): Promise<Map<string, RefLog>> {
+  const out = new Map<string, RefLog>()
+  const walk = async (dir: string, depth: number) => {
+    for (const f of await $.fs.list(dir).catch(() => [])) {
+      const p = `${dir}/${f.name}`
+      if (f.kind === 'dir' && depth < 8) await walk(p, depth + 1)
+      else if (f.kind === 'file') out.set(p, { size: f.size, mtimeMs: f.mtimeMs })
+    }
+  }
+  await walk(`${common}/logs/refs/remotes`, 0)
+  return out
+}
+
+// Starts looking at the repository holding `dir`. What its reflogs hold now is old news,
+// except lines from `since` on (the call that showed this folder may itself have pushed).
+async function addRepoDir($: EngineInterface, dir: string | null | undefined, since?: number) {
+  if (!dir) return
+  let path = winPath(dir.trim())
+  if (!path) return
+  if (!isAbs(path)) {
+    const root = await $.session.root().catch(() => '')
+    if (!root) return
+    path = `${root}/${path}`
+  }
+  const common = await commonDirOf($, path).catch(() => '')
+  const key = common.toLowerCase()
+  if (!common || gitDirs.has(key) || gitDirs.size >= MAX_GIT_DIRS) return
+  const now = await $.clock.now()
+  const entry: GitDir = { path: common, since: since ?? now, logs: new Map() }
+  gitDirs.set(key, entry)
+  for (const [p, s] of await refLogs($, common)) {
+    // Touched since `since`: read again from the start; its lines are filtered by time.
+    entry.logs.set(p, since !== undefined && s.mtimeMs >= since - 2000 ? { size: 0, mtimeMs: 0 } : s)
+  }
+  syncRefsTimer($)
+}
+
+function syncRefsTimer($: EngineInterface) {
+  if (gitDirs.size) {
+    refsTimer ??= $.clock.every(REFS_MS, () => {
+      void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
+    })
+  } else {
+    refsTimer?.cancel()
+    refsTimer = null
+  }
+}
+
+// The GitHub repository a remote of this repository points at (pushurl first).
+async function remoteRepo($: EngineInterface, common: string, remote: string): Promise<string | null> {
+  const text = String(await $.fs.read(`${common}/config`).catch(() => ''))
+  let inside = false
+  let url: string | null = null
+  let pushUrl: string | null = null
+  for (const line of text.split(/\r?\n/)) {
+    const sec = /^\s*\[\s*([\w.-]+)(?:\s+"([^"]*)")?\s*\]/.exec(line)
+    if (sec) {
+      inside = sec[1]!.toLowerCase() === 'remote' && sec[2] === remote
+      continue
+    }
+    if (!inside) continue
+    const kv = /^\s*(url|pushurl)\s*=\s*(.+?)\s*$/i.exec(line)
+    if (kv && kv[1]!.toLowerCase() === 'pushurl') pushUrl ??= kv[2]!
+    else if (kv) url ??= kv[2]!
+  }
+  const u = pushUrl ?? url
+  return u ? repoInText(unquote(u)) : null
+}
+
+// Reflog line: "<old> <new> Name <mail> 1764400000 +0400\tupdate by push".
+const REFLOG_RE = /^[0-9a-f]{40,64} ([0-9a-f]{40,64}) .*? (\d{9,}) [+-]\d{4}\t(.*)$/
+
+async function checkRefs($: EngineInterface) {
+  if (checkingRefs || !gitDirs.size) return
+  checkingRefs = true
+  try {
+    for (const g of gitDirs.values()) {
+      const now = await refLogs($, g.path)
+      // The newest push per GitHub repository in this look.
+      const pushed = new Map<string, { branch: string; at: number }>()
+      for (const [p, s] of now) {
+        const old = g.logs.get(p)
+        if (old && old.size === s.size && old.mtimeMs === s.mtimeMs) continue
+        g.logs.set(p, s)
+        // A file that shrank was rewritten (reflog expire): read it all, the time filter decides.
+        const offset = old && old.size <= s.size ? old.size : 0
+        if (s.size <= offset) continue
+        const added = String(await $.fs.read(p, { offset, length: Math.min(s.size - offset, 1 << 20) }).catch(() => ''))
+        const rel = p.slice(`${g.path}/logs/refs/remotes/`.length)
+        const cut = rel.indexOf('/')
+        if (cut < 0) continue
+        const remote = rel.slice(0, cut)
+        const branch = rel.slice(cut + 1)
+        for (const line of added.split('\n')) {
+          const m = REFLOG_RE.exec(line.replace(/\r$/, ''))
+          if (!m || !/^update by push/.test(m[3]!) || /^0+$/.test(m[1]!)) continue
+          const at = Number(m[2]) * 1000
+          if (at < g.since - 2000) continue
+          const repo = await remoteRepo($, g.path, remote)
+          if (!repo) continue
+          const was = pushed.get(repo)
+          if (!was || at >= was.at) pushed.set(repo, { branch, at })
+        }
+      }
+      for (const [repo, { branch, at }] of pushed) await watch($, repo, 'git ref', branch, at)
+    }
+  } finally {
+    checkingRefs = false
+  }
+}
+
+// The chat's folder and the repositories right under it (C:/work/app in a chat at C:/work).
+async function seedRepos($: EngineInterface) {
+  const root = await $.session.root().catch(() => '')
+  const cwd = await $.session.cwd().catch(() => '')
+  for (const d of [root, cwd]) if (d) await addRepoDir($, d)
+  if (!root) return
+  const kids = await $.fs.list(root).catch(() => [])
+  for (const k of kids.slice(0, 200)) {
+    if (k.kind === 'dir' && !k.name.startsWith('.')) await addRepoDir($, `${root}/${k.name}`)
+  }
 }
 
 const short = (repo: string) => repo.split('/')[1] ?? repo
@@ -931,8 +1146,9 @@ export const register: Register = on => {
       .register({
         name: 'watch',
         description:
-          'Show GitHub Actions runs of a repository live in the GitHub pane. Call it right after you start a workflow ' +
-          '(workflow_dispatch, a re-run) by any means other than git push; git push is noticed by itself.',
+          'Show GitHub Actions runs of a repository live in the GitHub pane. Pushes are noticed by themselves ' +
+          '(git push, a script that pushes, GitHub MCP writes). Call it right after you start a workflow some other way: ' +
+          'a workflow_dispatch or re-run from a script, curl or the web.',
         inputSchema: {
           type: 'object',
           properties: { repo: { type: 'string', description: 'owner/name, e.g. octocat/hello-world' } },
@@ -948,6 +1164,14 @@ export const register: Register = on => {
       await log($, `session.start: ${String(err)}`)
     }
     await publish($).catch(() => undefined)
+    // In the background: the chat must not wait for a folder scan.
+    void seedRepos($).catch(err => log($, `seed: ${String(err)}`))
+    return next(e)
+  })
+
+  // A push from a background task or a subagent lands between tool calls.
+  on('turn.complete', async ($, e, next) => {
+    void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
     return next(e)
   })
 
@@ -979,13 +1203,21 @@ export const register: Register = on => {
       return { result: `Watching ${repo}: its runs show in the GitHub pane.` } as never
     }
 
+    const calledAt = await $.clock.now().catch(() => 0)
     const ran = await next(e)
     try {
       if (ran.deny !== undefined) return ran
+      // Folders the chat works in: their repositories' reflogs show pushes made by any means.
+      for (const k of ['file_path', 'path', 'notebook_path', 'cwd']) {
+        const v = args[k]
+        if (typeof v === 'string' && v) void addRepoDir($, v.replace(/[\\/][^\\/]*\.[^\\/.]+$/, '')).catch(() => undefined)
+      }
       if (tool === 'Bash' || tool === 'PowerShell') {
         const cmd = String(args.command ?? '')
         const at = pushAt(cmd)
-        const push = at >= 0
+        // A push the command text does not show (python deploy.py, a quoted git.exe, an
+        // alias): its output still names the repository and the ref.
+        const push = at >= 0 || (ran.isError !== true && looksPushed(ran.result))
         const out = push ? outputText(ran.result) : ''
         const branch = push ? branchOfPushOutput(ran.result) : null
         // A push that updated nothing on GitHub: a dry run, every ref rejected (the exit code
@@ -1001,10 +1233,14 @@ export const register: Register = on => {
             (push ? repoOfPushOutput(ran.result) : repoInText(cmd)) ??
             (await repoOfDir($, dirOf(cmd, at))) ??
             repoInText(cmd)
-          if (repo) await watch($, repo, push ? 'git push' : 'dispatch', branch)
+          if (repo) await watch($, repo, push ? (at >= 0 ? 'git push' : 'push output') : 'dispatch', branch)
           else await log($, `no repo for a ${push ? 'push' : 'dispatch'} (${cmd.length} chars)`)
         }
-      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|merge_pull_request|create_pull_request|update_pull_request_branch)$/.test(tool) && ran.isError !== true) {
+        // A push with no output to read (-q, a script that keeps it, a background task):
+        // git's own record of it. A folder seen first in this command counts from its start.
+        await addRepoDir($, dirOf(cmd, -1), calledAt || undefined)
+        await checkRefs($)
+      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|create_branch|merge_pull_request|create_pull_request|update_pull_request_branch)$/.test(tool) && ran.isError !== true) {
         const owner = String(args.owner ?? '')
         const name = String(args.repo ?? '')
         const what = tool.replace('mcp__github__', '')

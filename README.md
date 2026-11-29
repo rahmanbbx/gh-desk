@@ -39,9 +39,9 @@ A fine-grained token with read access to Actions, Contents and Metadata is enoug
 
 ## Usage
 
-- The pane opens by itself after a `git push` (in Bash or PowerShell, also behind `GIT_CONFIG_*=...` variables), a workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`), or a write through the `github` MCP server (file writes, a new or updated PR, a merge). A dry run, a rejected push and "Everything up-to-date" open nothing.
+- The pane opens by itself after a push, whatever ran it: `git push` in Bash or PowerShell, a script or alias that pushes (its output names the repository), or a quiet push (`-q`, hidden output, a background task, a worktree), which git records in `.git/logs/refs/remotes`. The mod reads those files in the chat's folder, the repositories right under it and any folder Claude works in, after each command, at the end of a turn and every 15 seconds. A new commit on a branch the pane follows (pushed from another chat or a terminal) opens it within a minute. A workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`) and a write through the `github` MCP server (file writes, a new branch, a new or updated PR, a merge) open it too. A dry run, a rejected push and "Everything up-to-date" open nothing.
 - `/github` opens the pane. `/github owner/repo` shows a repository. A bare name works too (`/github my-app`): the owner is taken from the token.
-- Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way.
+- Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way (a dispatch from a script, the web).
 - The Actions, Commits and PR buttons in a block open and close those sections. Hide removes the block.
 
 The mod's log is `~/.claude/mods-logs/gh-desk.log`.
