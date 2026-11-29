@@ -895,11 +895,12 @@ function markOf(status: string, conclusion: string | null) {
   return '✗'
 }
 
-// Inside a repository's block: its own colour for what runs and what went well, red only for failure.
+// Inside a repository's block: its own colour for what runs, plain text (white or black by
+// theme) for what went well, red only for failure.
 function tintOf(status: string, conclusion: string | null, hue: string) {
   if (isLive(status)) return hue
-  if (conclusion === 'skipped' || conclusion === 'cancelled') return undefined
-  return conclusion === 'success' ? hue : BAD
+  if (conclusion === 'skipped' || conclusion === 'cancelled' || conclusion === 'success') return undefined
+  return BAD
 }
 
 function colorOf(status: string, conclusion: string | null) {
@@ -1118,7 +1119,7 @@ export const register: Register = on => {
             {cut(lead, cw)}
           </Text>
           {total > 0 ? (
-            <Progress key={`p-${r.id}`} label={`${r.name}: ${d} of ${total} steps`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive ? hue : color} />
+            <Progress key={`p-${r.id}`} label={`${r.name}: ${d} of ${total} steps`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive || r.conclusion === 'success' ? hue : color} />
           ) : null}
           {isOpen
             ? r.jobs.map(j => (
