@@ -3,6 +3,9 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { GhCommit, GhFile, GhJob, GhPull, GhRepoInfo, GhRun, GhStep, SectionView } from '../types'
 
 const NAME = 'gh-desk'
+// How often the mod looks for a new chat (/clear, a resume).
+const SESSION_MS = 15_000
+let sessionTimer: { cancel: () => void } | null = null
 const PANE = 'github'
 const TITLE = 'GitHub'
 const RUNS = { plugin: 'gh-desk', key: 'runs' } as const
@@ -52,15 +55,18 @@ const BAND_HOLD_MS = 60_000
 const KEEP_RUNS_PER_REPO = 6
 // Commits and PRs: refreshed this often while the mod follows a repository.
 const INFO_MS = 60_000
+// A [skip ci] push_files may still have made a new branch, and GitHub runs that: look for a moment.
+const SKIP_LOOK_MS = 20_000
 const KEEP_COMMITS = 5
 const KEEP_PULLS = 5
 
-const GOOD = 'green'
 const BAD = 'red'
 const LIVE = 'blue'
 
 // found: a run of this watch has shown up, so the pane stops saying "waiting for a run".
-type Watch = { since: number; until: number; found?: boolean }
+// branches: the branches pushed to; a run of another branch is not this watch's. None: any branch.
+// live: a run that is live counts whatever its age (the watch tool: a run started before the call).
+type Watch = { since: number; until: number; found?: boolean; branches?: Set<string>; live?: boolean }
 
 let home = ''
 let token: string | null = null
@@ -85,12 +91,47 @@ const validSince = (v: unknown, now: number) => (typeof v === 'number' && Number
 const storedKnownOf = (raw: StoredChat | undefined) =>
   Array.isArray(raw?.known) ? raw.known.filter((x): x is string => typeof x === 'string') : []
 
-async function sessionChanged($: EngineInterface): Promise<boolean> {
+// One switch at a time: a caller that arrives while the store is being read waits for that
+// switch, so it never goes on with the old chat's lists (the switch would wipe what it added).
+let switching: Promise<boolean> | null = null
+function sessionChanged($: EngineInterface): Promise<boolean> {
+  switching ??= switchSession($).finally(() => {
+    switching = null
+  })
+  return switching
+}
+
+// Notices /clear or a resume (no session.start) and loads the new chat's repositories.
+async function checkSession($: EngineInterface) {
+  if (await sessionChanged($)) void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
+}
+
+// A chat's entry is written again after this long: a chat left open is not "idle" for pruneStore.
+const TOUCH_MS = 3_600_000
+let storedAt = 0
+async function touchChat($: EngineInterface) {
+  if (sessionKey && (await $.clock.now()) - storedAt > TOUCH_MS) await saveKnown($)
+}
+
+async function switchSession($: EngineInterface): Promise<boolean> {
   const id = await $.session.id().catch(() => '')
-  // The id showed up only after restore: adopt it, nothing to reset.
+  // The id showed up only after restore: adopt it. Its saved entry is merged in, not replaced;
+  // when the store cannot be read nothing is written, and the next look tries again.
   if (id && !sessionKey && sessionSince) {
+    let unread = false
+    const mine = (await $.store.get(`s:${id}`).catch(() => {
+      unread = true
+      return undefined
+    })) as StoredChat | undefined
+    if (unread || sessionKey) return false
     sessionKey = `s:${id}`
+    const saved = storedKnownOf(mine)
+    known = [...new Set([...known, ...saved])]
+    sessionSince = Math.min(sessionSince, validSince(mine?.since, sessionSince))
+    await $.state.set(SINCE, sessionSince)
     await saveKnown($)
+    syncInfoTimer($)
+    if (saved.length) void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
     return false
   }
   if (!id || !sessionKey || `s:${id}` === sessionKey) return false
@@ -102,8 +143,12 @@ async function sessionChanged($: EngineInterface): Promise<boolean> {
   runs = []
   watches.clear()
   pushedBranch.clear()
+  branchHead.clear()
+  staleJobs.clear()
   seen.clear()
   pendingRefresh.clear()
+  pollFails.clear()
+  pollPause.clear()
   await $.state.set(SINCE, sessionSince)
   await $.state.set(REPOS, [])
   await saveKnown($)
@@ -116,6 +161,7 @@ async function saveKnown($: EngineInterface) {
   await $.state.set(KNOWN, known)
   if (!sessionKey) return
   const at = await $.clock.now()
+  storedAt = at
   await $.store.set(sessionKey, { since: sessionSince, known, at }).catch(err => log($, `store: ${String(err)}`))
 }
 
@@ -147,14 +193,38 @@ const homeOf = (root: string) => {
   return m ? m[1]! : (p.split('/.claude/')[0] ?? '')
 }
 
+// The profile folder ~ and $HOME mean: the environment says (the mod may sit anywhere, for
+// example --plugin-dir C:\dev\gh-desk); else where the mod is.
+async function homeFolder($: EngineInterface): Promise<string> {
+  const named = [await $.env.get('USERPROFILE').catch(() => undefined), await $.env.get('HOME').catch(() => undefined)]
+  for (const raw of named) {
+    const v = String(raw ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    // Git Bash spells C:\x as /c/x.
+    const p = v.replace(/^\/(?:cygdrive\/)?([a-zA-Z])(?=\/)/, (_, d: string) => `${d.toUpperCase()}:`)
+    if (/^(?:[A-Za-z]:)?\/[^/]/.test(p)) return p
+  }
+  return homeOf($.plugin.root)
+}
+
+// Log writes wait for each other: two read-modify-writes at once would drop a line.
+let logQueue: Promise<void> = Promise.resolve()
+
 async function log($: EngineInterface, line: string) {
+  const stamp = new Date().toISOString()
+  const job = logQueue.then(() => writeLog($, `${stamp} ${redact(line)}`))
+  logQueue = job
+  await job
+}
+
+// Never throws, so the queue never breaks.
+async function writeLog($: EngineInterface, entry: string) {
   try {
     const path = `${home}/.claude/mods-logs/${NAME}.log`
     let old = ''
     if (await $.fs.exists(path).catch(() => false)) old = String(await $.fs.read(path))
     // Keep the log short: the last ~200 lines.
     const kept = old.split('\n').slice(-200).join('\n')
-    await $.fs.write(path, `${kept}${kept && !kept.endsWith('\n') ? '\n' : ''}${new Date().toISOString()} ${redact(line)}\n`)
+    await $.fs.write(path, `${kept}${kept && !kept.endsWith('\n') ? '\n' : ''}${entry}\n`)
   } catch {
     // Logging must never break the session.
   }
@@ -162,14 +232,24 @@ async function log($: EngineInterface, line: string) {
 
 // The token: GITHUB_TOKEN or GH_TOKEN, else the github MCP server's Authorization header in
 // ~/.claude.json. It is read into memory only and never written anywhere.
+// After a 401, or with no token found, the sources are read again only after this long: ~/.claude.json
+// can be megabytes, and every poll and refresh asks for the token.
+const TOKEN_REJECTED_MS = 2 * 60_000
+const TOKEN_MISSING_MS = 20_000
+let tokenLookAt = 0
+// True from a 401 until a token is found again: with no token at hand, the line says why.
+let tokenRejected = false
+
 async function readToken($: EngineInterface): Promise<string | null> {
   if (token) return token
+  if ((await $.clock.now()) < tokenLookAt) return null
   // A token in the environment wins: GITHUB_TOKEN or GH_TOKEN, as gh reads them.
   const fromEnv =
     (await $.env.get('GITHUB_TOKEN').catch(() => undefined))?.trim() ||
     (await $.env.get('GH_TOKEN').catch(() => undefined))?.trim()
   if (fromEnv) {
     token = fromEnv
+    tokenRejected = false
     return token
   }
   try {
@@ -185,6 +265,8 @@ async function readToken($: EngineInterface): Promise<string | null> {
   } catch {
     token = null
   }
+  if (token) tokenRejected = false
+  else tokenLookAt = (await $.clock.now()) + TOKEN_MISSING_MS
   return token
 }
 
@@ -196,6 +278,8 @@ type GhResult = { status: number; data: any | null }
 // Until this clock time GitHub's rate limit is spent: no requests, one problem line.
 let rateUntil = 0
 const FETCH_TIMEOUT_MS = 20_000
+const NO_TOKEN = 'No GitHub token: set GITHUB_TOKEN, or connect the github MCP server with a token'
+const TOKEN_REJECTED = 'GitHub rejected the token (401)'
 
 // One GitHub GET: its status with the data, never a throw. The status travels with the
 // answer (no shared variable): poll and refresh run at once and would mix them up.
@@ -203,7 +287,7 @@ const FETCH_TIMEOUT_MS = 20_000
 async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhResult> {
   const t = await readToken($)
   if (!t) {
-    await setProblem($, 'No GitHub token: set GITHUB_TOKEN, or connect the github MCP server with a token')
+    await setProblem($, tokenRejected ? TOKEN_REJECTED : NO_TOKEN)
     return { status: 0, data: null }
   }
   const now = await $.clock.now()
@@ -233,15 +317,22 @@ async function ghr($: EngineInterface, path: string, quiet = false): Promise<GhR
   const status = res.status
   if (status === 401) {
     token = null
+    tokenRejected = true
+    tokenLookAt = now + TOKEN_REJECTED_MS
     // A new token may read PRs: ask again.
     pullsForbidden.clear()
-    await setProblem($, 'GitHub rejected the token (401)')
+    await setProblem($, TOKEN_REJECTED)
     return { status, data: null }
   }
   // A secondary rate limit is a 403 with retry-after: a pause, not a missing permission.
-  if (status === 429 || (status === 403 && (res.headers['x-ratelimit-remaining'] === '0' || res.headers['retry-after']))) {
-    const reset = Number(res.headers['x-ratelimit-reset'] ?? 0) * 1000
-    const retry = Number(res.headers['retry-after'] ?? 0) * 1000
+  // Some secondary limits come with no header at all: the body then says so.
+  if (status === 429 || (status === 403 && (res.headers['x-ratelimit-remaining'] === '0' || res.headers['retry-after'] || /rate limit/i.test(String(res.text ?? '').slice(0, 2000))))) {
+    // The hourly reset counts only when that quota is spent: a secondary limit leaves it far away.
+    const spent = res.headers['x-ratelimit-remaining'] === '0'
+    // A header that is not a number (a proxy, junk) counts as absent: NaN would end the pause for good.
+    const num = (v: string | undefined) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+    const reset = spent ? num(res.headers['x-ratelimit-reset']) * 1000 : 0
+    const retry = num(res.headers['retry-after']) * 1000
     rateUntil = Math.max(reset, now + (retry || 60_000))
     const at = new Date(rateUntil)
     await setProblem($, `GitHub rate limit reached, resuming at ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`)
@@ -277,21 +368,43 @@ const pullFiles = new Map<string, number>()
 // Repository → when GitHub said 403 to its PRs: asked again after PULLS_RETRY_MS (the token may be fixed).
 const pullsForbidden = new Map<string, number>()
 const PULLS_RETRY_MS = 10 * 60_000
-const pullChecks = new Map<string, GhPull['checks']>()
+const pullChecks = new Map<string, { checks: GhPull['checks']; at: number }>()
+// A settled PR check is asked again after this long (the minute refresh skips one round).
+const PULL_CHECKS_TTL_MS = 90_000
 const defaultBranch = new Map<string, string>()
 // The branch this chat last pushed to, per repository: its commits are the ones to show,
 // even when it is not the default branch.
 const pushedBranch = new Map<string, string>()
 // "owner/name@branch": the newest commit the last refresh saw there.
 const branchHead = new Map<string, string>()
+// Repository → until when a new head commit is no push to wait for (a write marked [skip ci]).
+const quietUntil = new Map<string, number>()
+
+// A repository that is hidden forgets its heads: when it comes back, a commit made meanwhile
+// is not "a push this chat did not see".
+function dropHeads(repo: string) {
+  for (const key of [...branchHead.keys()]) if (key.startsWith(`${repo}@`)) branchHead.delete(key)
+}
 
 async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | null> {
+  // Per-commit and per-PR caches live as long as the chat: start over rather than grow for ever.
+  if (commitDetails.size > 300) commitDetails.clear()
+  if (pullFiles.size > 500) pullFiles.clear()
+  if (pullChecks.size > 500) pullChecks.clear()
   let main = defaultBranch.get(repo)
   if (!main) {
     const { status, data: info } = await ghr($, `/repos/${repo}`, true)
     if (!info) {
       // No such repository for this token (a misheard name): stop following it.
-      if (status === 404) await forget($, repo)
+      if (status === 404) {
+        await forget($, repo)
+        // Say why the block went: the poll never sees this repository again.
+        try {
+          $.ui.toast(`Repository ${repo} not found on GitHub (or the token cannot read it)`)
+        } catch {
+          // The toast is only a hint.
+        }
+      }
       return null
     }
     main = String(info.default_branch ?? 'main')
@@ -309,7 +422,9 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
   // The default branch was renamed: look it up again next time.
   if (lr.status === 404 || lr.status === 422) defaultBranch.delete(repo)
   // A failed call (rate limit, timeout, 5xx) keeps what the pane already shows; 409 is an empty repository.
-  if (!lr.data && ![404, 409, 422].includes(lr.status)) return null
+  // A 403 is the token lacking Contents (read): say so on the block, and still ask for the PRs.
+  const commitsDenied = !lr.data && lr.status === 403
+  if (!lr.data && !commitsDenied && ![404, 409, 422].includes(lr.status)) return null
   if (lr.data) await setProblem($, null)
   const list = lr.data
   // A new head on a followed branch since the last refresh: a push this chat did not see
@@ -318,7 +433,7 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
   const headKey = `${repo}@${branch}`
   const before = branchHead.get(headKey)
   if (head) branchHead.set(headKey, head)
-  if (head && before && before !== head && !watches.has(repo)) {
+  if (head && before && before !== head && !watches.has(repo) && (quietUntil.get(repo) ?? 0) < (await $.clock.now())) {
     const at = (await $.clock.now()) - INFO_MS - SLACK_MS
     $.clock.after(0, () => {
       void watch($, repo, 'new commit', null, at).catch(err => log($, `watch: ${String(err)}`))
@@ -372,7 +487,12 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
   if (askPulls && pr.status === 403) pullsForbidden.set(repo, await $.clock.now())
   else if (pr.data) pullsForbidden.delete(repo)
   // A failed call (rate limit, timeout, 5xx) keeps what the pane already shows.
-  if (!pr.data && pr.status !== 403) return null
+  // The commits are fresh, so the block shows them with the PRs it had (none yet when this is the first look).
+  if (!pr.data && pr.status !== 403) {
+    const { value: cur = [] } = await $.state.get(REPOS)
+    const prev = cur.find(r => r.repo === repo)
+    return { repo, branch, commits, pulls: prev?.pulls ?? [], pullsDenied: prev?.pullsDenied ?? false, ...(commitsDenied ? { commitsDenied } : {}), fetchedAt: await $.clock.now() }
+  }
   const pullsRaw = pr.data
   const pulls: GhPull[] = []
   // This chat only: PRs opened or updated since it began.
@@ -390,9 +510,11 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
       }
     }
     // Actions runs of the PR's head commit: the token may read Actions but not Checks.
-    // A settled result for a head commit does not change: asked once.
-    let checks: GhPull['checks'] = pullChecks.get(key) ?? 'none'
-    if (!pullChecks.has(key) && headSha) {
+    // A settled result is kept for a while, not for good: a re-run of the same head commit
+    // turns red to green (or the first look came before every workflow had started).
+    const cached = pullChecks.get(key)
+    let checks: GhPull['checks'] = cached?.checks ?? 'none'
+    if ((!cached || (await $.clock.now()) - cached.at >= PULL_CHECKS_TTL_MS) && headSha) {
       const ar = await gh($, `/repos/${repo}/actions/runs?head_sha=${headSha}&per_page=20`, true)
       const items: any[] = Array.isArray(ar?.workflow_runs) ? ar.workflow_runs : []
       if (items.length) {
@@ -401,7 +523,7 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
         else checks = 'ok'
       }
       // "No runs" right after a PR opens may only mean GitHub has not started them yet.
-      if (ar && checks !== 'running' && (items.length || (await $.clock.now()) - ms(p.updated_at) > 120_000)) pullChecks.set(key, checks)
+      if (ar && checks !== 'running' && (items.length || (await $.clock.now()) - ms(p.updated_at) > 120_000)) pullChecks.set(key, { checks, at: await $.clock.now() })
     }
     pulls.push({
       number,
@@ -414,7 +536,7 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
       checks,
     })
   }
-  return { repo, branch, commits, pulls, pullsDenied: pr.status === 403, fetchedAt: await $.clock.now() }
+  return { repo, branch, commits, pulls, pullsDenied: pr.status === 403, ...(commitsDenied ? { commitsDenied } : {}), fetchedAt: await $.clock.now() }
 }
 
 // Repositories asked for while a refresh runs: done right after it, not dropped.
@@ -436,6 +558,7 @@ async function refreshRepos($: EngineInterface, only?: string) {
         return null
       })
       // "Hide" while GitHub answered: do not bring the block back.
+      if (!known.includes(repo)) dropHeads(repo)
       if (!info || !known.includes(repo)) continue
       const { value: cur = [] } = await $.state.get(REPOS)
       const next = [info, ...cur.filter(r => r.repo !== repo && known.includes(r.repo))]
@@ -504,6 +627,14 @@ async function setProblem($: EngineInterface, text: string | null) {
   if ((value ?? null) !== text) await $.state.set(PROBLEM, text)
 }
 
+// GitHub answered the runs list: a line about the token, the rate limit or this repository's Actions is over.
+// Other problems (a 404 on another repository) are not this call's to clear.
+async function clearStaleProblem($: EngineInterface, repo: string) {
+  const { value } = await $.state.get(PROBLEM)
+  if (typeof value !== 'string') return
+  if (value === TOKEN_REJECTED || value === NO_TOKEN || value.startsWith('GitHub rate limit') || value.startsWith(`No access to Actions of ${repo} `)) await $.state.set(PROBLEM, null)
+}
+
 const ms = (s: unknown) => (typeof s === 'string' ? Date.parse(s) || 0 : 0)
 const isLive = (status: string) => status !== 'completed'
 
@@ -559,7 +690,11 @@ function syncTimers($: EngineInterface) {
       void poll($).catch(err => log($, `poll: ${String(err)}`))
     })
     ticker ??= $.clock.every(TICK_MS, async () => {
-      await $.state.set(CLOCK, { now: await $.clock.now() }).catch(() => undefined)
+      const now = await $.clock.now()
+      // Only stuck runs: the slow poll redraws once a minute, no need for a redraw every second.
+      if (allStuck(now) && now - lastTick < SLOW_POLL_MS) return
+      lastTick = now
+      await $.state.set(CLOCK, { now }).catch(() => undefined)
     })
   } else {
     poller?.cancel()
@@ -574,14 +709,36 @@ function finishText(r: GhRun) {
   const who = `${short(r.repo)} · ${r.name}`
   if (r.conclusion === 'success') return `✓ ${who}: done in ${time}`
   if (r.conclusion === 'cancelled') return `■ ${who}: cancelled`
+  const word = NEUTRAL_WORDS[String(r.conclusion)]
+  if (word) return `${markOf(r.status, r.conclusion)} ${who}: ${word}`
   const failed = r.jobs.flatMap(j => j.steps).find(s => s.conclusion === 'failure')
   return `✗ ${who}: failed${failed ? ` at step "${failed.name}"` : ''}`
+}
+
+// Conclusions that are neither a success nor a failure (a fork's run waiting for approval).
+const NEUTRAL_WORDS: Record<string, string> = { action_required: 'waiting for approval', neutral: 'neutral', stale: 'stale', skipped: 'skipped' }
+// Live runs that sit in a queue (waiting for an environment approval) for this long are
+// asked about once a minute, not every 5 s: nothing happens until someone approves.
+const STUCK_MS = 5 * 60_000
+const SLOW_POLL_MS = 60_000
+let lastSlowPoll = 0
+let lastTick = 0
+
+// Only stuck runs are live and no watch waits for a first run.
+function allStuck(now: number) {
+  const live = runs.filter(r => isLive(r.status))
+  return live.length > 0 && live.every(r => r.status !== 'in_progress' && now - r.startedAt > STUCK_MS) && [...watches.values()].every(w => w.found)
 }
 
 async function poll($: EngineInterface) {
   if (polling) return
   polling = true
   try {
+    const at = await $.clock.now()
+    if (allStuck(at)) {
+      if (at - lastSlowPoll < SLOW_POLL_MS) return
+      lastSlowPoll = at
+    }
     if (await sessionChanged($)) return
     const repos = new Set([...watches.keys(), ...runs.filter(r => isLive(r.status)).map(r => r.repo)])
     for (const repo of repos) {
@@ -599,10 +756,31 @@ async function poll($: EngineInterface) {
   }
 }
 
+// Repository → polls in a row that failed, and until when it is left alone after FAIL_LIMIT of them:
+// a revoked token or a dead network would otherwise cost a request every 5 s for as long as a run is live.
+const pollFails = new Map<string, number>()
+const pollPause = new Map<string, number>()
+const FAIL_LIMIT = 6
+
 async function pollRepo($: EngineInterface, repo: string) {
   const now = await $.clock.now()
+  if ((pollPause.get(repo) ?? 0) > now) {
+    // Left alone for now: a watch still ends when its grace time is over.
+    const w = watches.get(repo)
+    if (w && now > w.until && !runs.some(x => x.repo === repo && isLive(x.status))) watches.delete(repo)
+    return
+  }
   // 30: one push can start more than ten workflows.
   const { status, data } = await ghr($, `/repos/${repo}/actions/runs?per_page=30`, true)
+  if (data) {
+    pollFails.delete(repo)
+    pollPause.delete(repo)
+    await clearStaleProblem($, repo)
+  } else if (status !== 429 && status !== 404) {
+    const n = (pollFails.get(repo) ?? 0) + 1
+    pollFails.set(repo, n)
+    if (n >= FAIL_LIMIT) pollPause.set(repo, now + SLOW_POLL_MS)
+  }
   if (!data) {
     if (status === 404) {
       await forget($, repo)
@@ -634,13 +812,29 @@ async function pollRepo($: EngineInterface, repo: string) {
     const old = runs.find(x => x.id === id)
     // A re-run keeps its id and created_at and gets a new run_started_at.
     const started = Math.max(ms(r.created_at), ms(r.run_started_at))
-    const isRerun = old !== undefined && !isLive(old.status) && r.status !== 'completed' && started > old.startedAt
-    const isNew = !old && !seen.has(id) && w !== undefined && started >= w.since - SLACK_MS
+    // One that finished before the poll saw it live says so by its attempt number.
+    const isRerun = old !== undefined && !isLive(old.status) && (r.status !== 'completed' || Number(r.run_attempt) > 1) && started > old.startedAt
+    // A seen run trimmed off the pane is not new, unless it is live again: a re-run of it.
+    // A schedule run is never this chat's doing.
+    const isNew =
+      !old &&
+      // A re-run of a trimmed run is already done when first seen: its attempt number says so.
+      (!seen.has(id) || r.status !== 'completed' || (w !== undefined && started >= w.since - SLACK_MS && Number(r.run_attempt) > 1)) &&
+      w !== undefined &&
+      (started >= w.since - SLACK_MS || (w.live === true && r.status !== 'completed')) &&
+      String(r.event ?? '') !== 'schedule' &&
+      (!w.branches || w.branches.has(String(r.head_branch ?? '')))
     if (!old && !isNew) continue
-    if (old && !isLive(old.status) && !isRerun) continue
+    if (old && !isLive(old.status) && !isRerun) {
+      // Its jobs failed to load when it completed: try again, the steps are stale.
+      if (staleJobs.has(id)) await updateJobs($, old)
+      continue
+    }
     const wasLive = old && !isRerun ? isLive(old.status) : true
     const run = runOf(r, repo, isRerun ? undefined : old)
     await updateJobs($, run)
+    // "Hide" while the jobs were fetched: the block must not come back with this run.
+    if (gone(repo)) return
     seen.add(id)
     if (old) runs = runs.map(x => (x.id === id ? run : x))
     else runs = [run, ...runs]
@@ -664,6 +858,8 @@ async function pollRepo($: EngineInterface, repo: string) {
     if (!one.data) continue
     const run = runOf(one.data, repo, old)
     await updateJobs($, run)
+    // "Hide" while the jobs were fetched: the run is gone with its block.
+    if (!runs.some(x => x.id === old.id)) continue
     runs = runs.map(x => (x.id === old.id ? run : x))
     if (!isLive(run.status)) finished($, run, now)
   }
@@ -671,9 +867,29 @@ async function pollRepo($: EngineInterface, repo: string) {
   if (w && now > w.until && !runs.some(x => x.repo === repo && isLive(x.status))) watches.delete(repo)
 }
 
+// Nobody is following this repository any more (Hide): no watch and no live run.
+const gone = (repo: string) => !watches.has(repo) && !runs.some(x => x.repo === repo && isLive(x.status))
+
+// A big matrix has more jobs than one page holds: 100 is GitHub's page size, 5 pages the cap.
+const JOBS_PAGE = 100
+const MAX_JOB_PAGES = 5
+// Completed runs whose jobs could not be loaded: asked again on the next poll.
+const staleJobs = new Set<number>()
+
 async function updateJobs($: EngineInterface, run: GhRun) {
-  const jobs = await gh($, `/repos/${run.repo}/actions/runs/${run.id}/jobs?per_page=50`, true)
-  if (jobs && Array.isArray(jobs.jobs)) run.jobs = jobs.jobs.map(jobOf)
+  const all: any[] = []
+  for (let page = 1; page <= MAX_JOB_PAGES; page++) {
+    const res = await gh($, `/repos/${run.repo}/actions/runs/${run.id}/jobs?per_page=${JOBS_PAGE}${page > 1 ? `&page=${page}` : ''}`, true)
+    if (!res || !Array.isArray(res.jobs)) {
+      // A failed call keeps the jobs the card has; a completed run is asked again later.
+      if (!isLive(run.status)) staleJobs.add(run.id)
+      return
+    }
+    all.push(...res.jobs)
+    if (!res.jobs.length || all.length >= Number(res.total_count ?? 0)) break
+  }
+  staleJobs.delete(run.id)
+  run.jobs = all.map(jobOf)
 }
 
 function finished($: EngineInterface, run: GhRun, now: number) {
@@ -695,6 +911,8 @@ const normRuns = (list: GhRun[]) => list.map(r => ({ ...r, jobs: (r.jobs ?? []).
 const normInfos = (list: GhRepoInfo[]) =>
   list.map(i => ({
     ...i,
+    // Older versions saved no branch: the default one is drawn until the next refresh.
+    branch: i.branch || 'main',
     commits: (i.commits ?? []).map(c => ({ ...c, names: c.names ?? [], fileList: c.fileList ?? [] })),
     pulls: i.pulls ?? [],
     pullsDenied: i.pullsDenied ?? false,
@@ -714,7 +932,15 @@ async function restore($: EngineInterface) {
   const sid = await $.session.id().catch(() => '')
   sessionKey = sid ? `s:${sid}` : ''
   const now = await $.clock.now()
-  const raw = sessionKey ? ((await $.store.get(sessionKey).catch(() => undefined)) as StoredChat | undefined) : undefined
+  let unread = false
+  const raw = sessionKey
+    ? ((await $.store.get(sessionKey).catch(() => {
+        unread = true
+        return undefined
+      })) as StoredChat | undefined)
+    : undefined
+  // The entry could not be read: write none (it would replace the saved one); the id is adopted later.
+  if (unread) sessionKey = ''
   sessionSince = validSince(raw?.since, now)
   await $.state.set(SINCE, sessionSince)
   known = [...new Set([...early, ...storedKnownOf(raw)])]
@@ -722,12 +948,10 @@ async function restore($: EngineInterface) {
   runs = runs.filter(r => known.includes(r.repo) && (r.startedAt >= sessionSince - SLACK_MS || isLive(r.status)))
   runs.forEach(r => seen.add(r.id))
   const { value: infos = [] } = await $.state.get(REPOS)
-  await $.state.set(
-    REPOS,
-    infos
-      .filter(i => known.includes(i.repo))
-      .map(i => ({ ...i, commits: (i.commits ?? []).map(c => ({ ...c, names: c.names ?? [], fileList: c.fileList ?? [] })), pulls: i.pulls ?? [], pullsDenied: i.pullsDenied ?? false })),
-  )
+  const savedInfos = normInfos(infos.filter(i => known.includes(i.repo)))
+  await $.state.set(REPOS, savedInfos)
+  // The branch this chat pushed to is the one it showed: keep showing it after a reload.
+  for (const i of savedInfos) if (i.branch) pushedBranch.set(i.repo, i.branch)
   await saveKnown($)
   await pruneStore($, now)
   // A problem from before a reload may be fixed; the next request says again.
@@ -740,27 +964,59 @@ let login: string | null = null
 
 // "app", "someone/app" (a misheard owner), a URL: the repository GitHub knows,
 // trying the token owner's account when the given owner has no such repository.
-async function resolveRepo($: EngineInterface, input: string): Promise<string | null> {
-  const text = input.trim().replace(/\/+$/, '').replace(/\.git$/, '')
+// trouble: set when GitHub could not answer (no token, no network, a rate limit), so "no such
+// repository" would be a wrong guess.
+type Resolved = { repo: string | null; trouble?: string }
+
+// What a failed GitHub call says about GitHub itself; null for a plain 403 or 404.
+async function troubleOf($: EngineInterface, status: number): Promise<string | null> {
+  if (status === 429) return 'GitHub rate limit reached, try again in a minute'
+  if (status === 401) return TOKEN_REJECTED
+  if (status === 0 && !(await readToken($))) return tokenRejected ? TOKEN_REJECTED : NO_TOKEN
+  if (status === 0 || status >= 500) return 'GitHub could not be reached'
+  return null
+}
+
+// The repository a typed or pasted spelling means: quotes, a closing dot or comma, the API
+// address, owner/name#12, owner/name:branch and owner/name/tree/main all name owner/name.
+function tidyRepoInput(input: string): string {
+  const t = input.trim().replace(/^["'`<(\[]+|["'`>)\],;!?]+$/g, '').replace(/([^.])\.$/, '$1')
+  const api = /^(?:https?:\/\/)?api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)(?:\/\S*)?$/i.exec(t)
+  if (api) return api[1]!
+  const m = /^([\w.-]+\/[\w.-]+?)(?:[#:]\S*|\/(?:tree|blob|pull|pulls|issues|actions|commit|commits|releases|tags|branches|compare|wiki)(?:\/\S*)?)$/i.exec(t)
+  return m ? m[1]! : t
+}
+
+// exact: the name comes from the model (the watch tool), not from a person's voice: an
+// owner/name that GitHub does not show is not swapped for the token owner's namesake.
+async function resolveRepo($: EngineInterface, input: string, exact = false): Promise<Resolved> {
+  const text = tidyRepoInput(input).replace(/\/+$/, '').replace(/\.git$/, '')
   const named = REPO_RE.test(text) ? text : repoInText(text)
   const name = named ? named.split('/')[1]! : /^[\w.-]+$/.test(text) ? text : null
-  if (!name) return null
+  if (!name) return { repo: null }
+  let trouble: string | null = null
   if (named) {
-    const hit = await gh($, `/repos/${named}`, true)
-    if (hit?.full_name) return String(hit.full_name)
+    const { status, data: hit } = await ghr($, `/repos/${named}`, true)
+    if (hit?.full_name) return { repo: String(hit.full_name) }
+    trouble = await troubleOf($, status)
+    if (exact) return { repo: null, trouble: trouble ?? undefined }
   }
   if (!login) {
-    const me = await gh($, '/user', true)
+    const { status, data: me } = await ghr($, '/user', true)
     login = me?.login ? String(me.login) : null
+    trouble ??= await troubleOf($, status)
   }
-  if (!login) return null
-  const mine = await gh($, `/repos/${login}/${name}`, true)
-  return mine?.full_name ? String(mine.full_name) : null
+  if (!login) return { repo: null, trouble: trouble ?? undefined }
+  const { status, data: mine } = await ghr($, `/repos/${login}/${name}`, true)
+  if (mine?.full_name) return { repo: String(mine.full_name) }
+  trouble ??= await troubleOf($, status)
+  return { repo: null, trouble: trouble ?? undefined }
 }
 
 async function forget($: EngineInterface, repo: string) {
   known = known.filter(r => r !== repo)
   watches.delete(repo)
+  dropHeads(repo)
   runs = runs.filter(r => r.repo !== repo)
   await saveKnown($)
   const { value: cur = [] } = await $.state.get(REPOS)
@@ -771,18 +1027,49 @@ async function forget($: EngineInterface, repo: string) {
 
 // since: when the push happened, for one noticed a little later (a git reflog line, a new
 // commit on the next refresh); a run created after it counts. Now when left out.
-async function watch($: EngineInterface, given: string, why: string, branch?: string | null, since?: number) {
+// skipCi: the write's message says no workflow runs for it: follow the repository, wait for nothing.
+// wide: the push updated several refs (branches, a tag): runs of any ref count, not one branch's.
+// quick: the push's commit says "[skip ci]" (read from the command): look briefly, not the grace.
+async function watch($: EngineInterface, given: string, why: string, branch?: string | null, since?: number, skipCi = false, opts: { wide?: boolean; quick?: boolean; show?: string } = {}) {
   await sessionChanged($)
   // "Owner/App" from a remote and "owner/app" from GitHub: one block.
   const repo = known.find(k => k.toLowerCase() === given.toLowerCase()) ?? given
+  // Taken at once, before any await: a parallel call spelling the name differently finds it.
+  const isNewRepo = !known.includes(repo)
+  if (isNewRepo) known = [repo, ...known]
+  // A new push or workflow: ask again at once, whatever the earlier polls met.
+  pollFails.delete(repo)
+  pollPause.delete(repo)
   // A branch: show its commits. '': back to the default branch. null/undefined: keep.
   if (branch) pushedBranch.set(repo, branch)
   else if (branch === '') pushedBranch.delete(repo)
+  // show: list the commits of this branch without listening to it only (a merge base).
+  if (opts.show) pushedBranch.set(repo, opts.show)
   const now = await $.clock.now()
   const start = since && since < now ? Math.max(since, now - LATE_MS) : now
   const w = watches.get(repo)
-  watches.set(repo, { since: w ? Math.min(w.since, start) : start, until: now + GRACE_MS })
-  await log($, `watch ${repo} (${why})`)
+  if (skipCi) {
+    // The refresh must not take the new commit for a push of someone else and wait for its runs.
+    quietUntil.set(repo, now + INFO_MS * 2)
+    // push_files makes a missing branch from the default one first: that creation starts a run.
+    if (why === 'push_files' && !w) watches.set(repo, { since: start, until: now + SKIP_LOOK_MS, branches: branch ? new Set([branch]) : undefined })
+  } else {
+    // A push to a branch listens to that branch; a dispatch, a merge or an unknown ref to any.
+    const branches = branch && !opts.wide && (!w || w.branches) ? new Set([...(w?.branches ?? []), branch]) : undefined
+    // A watch already waiting a full grace keeps it: a [skip ci] text must not cut a real wait short.
+    const until = now + (opts.quick ? SKIP_LOOK_MS : GRACE_MS)
+    // The watch tool asks again for what it already follows: the run it found stays found, or the pane waits for another.
+    const byTool = why === 'tool'
+    watches.set(repo, {
+      since: w ? Math.min(w.since, start) : start,
+      until: opts.quick && w ? Math.max(w.until, until) : until,
+      branches,
+      found: byTool && w?.found ? true : undefined,
+      live: byTool || w?.live ? true : undefined,
+    })
+  }
+  await log($, `watch ${repo} (${why}${skipCi ? ', skip ci' : ''})`)
+  if (isNewRepo) await saveKnown($)
   await follow($, repo)
   // Like Helper Desk: every push or workflow start brings the pane up, even after it was closed.
   openPane($)
@@ -799,31 +1086,63 @@ const REPO_RE = /^[\w.-]+\/[\w.-]+$/
 
 const unquote = (s: string) => s.replace(/^["']|["']$/g, '')
 
-// Git Bash spells C:\x as /c/x (and /cygdrive/c/x); ~ is the home folder.
+// Git Bash spells C:\x as /c/x (and /cygdrive/c/x, WSL /mnt/c/x); ~ is the home folder.
 const winPath = (p: string) =>
   unquote(p)
     .replace(/^~(?=[\\/]|$)/, home)
-    .replace(/^\/(?:cygdrive\/)?([a-zA-Z])(?=\/|$)/, (_, d: string) => `${d.toUpperCase()}:`)
+    .replace(/^\/(?:cygdrive\/|mnt\/)?([a-zA-Z])(?=\/|$)/, (_, d: string) => `${d.toUpperCase()}:`)
 
-function repoInText(text: string): string | null {
+// bare: a github.com address anywhere in the text names the repository (a remote's URL); a
+// command's arguments (-f source=https://github.com/o/lib) are not that, only -R and the API form.
+function repoInText(text: string, bare = true): string | null {
   // The API form first: api.github.com/repos/owner/name would read as owner "repos".
   const m =
     // `gh api repos/owner/name/...` has no leading slash.
     /(?:^|[\s"'/])repos\/([\w.-]+\/[\w.-]+?)\/(?:actions|dispatches)/.exec(text) ??
-    /(?:^|\s)(?:-R|--repo)[\s=]+["']?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=["'`\s]|$)/.exec(text) ??
+    // A host name is case-insensitive (GitHub.com), -R is not (-r is another program's flag).
+    /(?:^|\s)(?:-R|--repo)[\s=]+["']?(?:https?:\/\/)?(?:[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\/)?([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=["'`\s]|$)/.exec(text) ??
     // An ssh alias (github.com-work:o/r) and a port (github.com:443/o/r) still name o/r.
-    /(?<!api\.)(?<![\w-])github\.com(?:-[\w-]+|:\d+)?[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?(?=[/\s"'`]|$)/.exec(text)
-  return m ? m[1]! : null
+    (bare
+      ? /(?<!api\.)(?<![\w-])github\.com(?:-[\w-]+|:\d+)?[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?(?=[/\s"'`]|$)/i.exec(text)
+      : null)
+  // A wiki (o/r.wiki.git) has no runs of its own.
+  return m && !/\.wiki$/i.test(m[1]!) ? m[1]! : null
 }
 
 // git push names the remote it reached: "To https://github.com/owner/name.git" (or git@github.com:owner/name).
 // This is the surest answer: it holds when the command has no cd and the chat's root is not the repository.
 function repoOfPushOutput(result: unknown): string | null {
-  if (result === undefined || result === null) return null
-  const text = typeof result === 'string' ? result : JSON.stringify(result)
-  const m = /(?:^|[\s"']|\\[nr])To\s+(?:https?:\/\/(?:[^@\s/]+@)?|ssh:\/\/git@|git@)?github\.com(?:-[\w-]+|:\d+)?[/:]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?(?=\s|\\[nr]|["'`]|$)/.exec(text)
-  return m ? m[1]! : null
+  return reposOfPushOutput(result)[0] ?? null
 }
+
+// Every repository a command pushed to (a loop over folders prints one "To" line each).
+function reposOfPushOutput(result: unknown): string[] {
+  if (result === undefined || result === null) return []
+  const text = typeof result === 'string' ? result : JSON.stringify(result)
+  const out: string[] = []
+  for (const b of pushedRemotes(text)) if (!out.includes(b.repo)) out.push(b.repo)
+  return out
+}
+
+// Every "To <GitHub remote>" block of a push output, with the text up to the next one: a
+// command may push several repositories.
+function pushedRemotes(text: string): Array<{ repo: string; text: string }> {
+  const host = /(?:[Ww]{3}\.|[Ss]{2}[Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm](?:-[\w-]+|:\d+)?/.source
+  const re = new RegExp(`${TO_START}To\\s+(?:(?:https?|ssh|git):\\/\\/)?(?:[^@\\s/]+@)?${host}[/:]([\\w.-]+\\/[\\w.-]+?)(?:\\.git)?\\/?(?=\\s|\\\\[nr]|["'\`]|$)`, 'g')
+  // A wiki (o/r.wiki.git) has no runs of its own.
+  const hits = [...text.matchAll(re)].filter(m => !/\.wiki$/i.test(m[1]!))
+  return hits.map((m, k) => {
+    const block = text.slice(m.index ?? 0, hits[k + 1]?.index ?? text.length)
+    // A fetch or pull after a push (`git push || git pull`) prints its own ref lines: not the push's.
+    const from = block.search(/(?:\n|\\n)From\s+\S/)
+    return { repo: m[1]!, text: from < 0 ? block : block.slice(0, from) }
+  })
+}
+
+// What may stand before the "To" of a push's remote line: the start of a line, a quote (a JSON
+// result), a literal \n, or PowerShell's "git : To ..." error wrapper. A commit subject that
+// says "... To github.com/x/y" is none of these.
+const TO_START = '(?:^|\\n|["\']|\\\\[nr]| : )'
 
 // A tool result as plain text with real line breaks (a JSON result spells them \n).
 function outputText(result: unknown): string {
@@ -836,70 +1155,1111 @@ function outputText(result: unknown): string {
   return (typeof result === 'string' ? result : JSON.stringify(result)).replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\r/g, '')
 }
 
-// The branch a git push updated: "   abc..def  main -> main" or " * [new branch]  x -> x".
-// Tags, deleted and rejected refs are not a branch to show.
+// The branch one line of push output says was updated: "   abc..def  main -> main",
+// " * [new branch]  x -> x" or --porcelain "*\trefs/heads/x:refs/heads/x\t[new branch]".
+// Tags, deleted, rejected and failed refs are not a branch to show.
+function branchOfLine(line: string): string | null {
+  const p = /^[ +*]\t[^:\t]*:([^\t]+)\t/.exec(line)
+  if (p) return /^refs\/heads\/(.+)$/.exec(p[1]!)?.[1] ?? null
+  if (/\[(?:new tag|tag update|new reference|deleted|rejected|remote rejected|remote failure|up to date)\]/.test(line)) return null
+  const m = /^[ \t]*(?:[+*!=t-][ \t]*)?(?:\[[^\]]+\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+([^\s"]+)/.exec(line)
+  const name = m ? m[1]!.replace(/[',}\\]+$/, '').replace(/^refs\/heads\//, '') : null
+  // refs/notes/x, refs/pull/1/head: a ref, not a branch.
+  return name && !name.startsWith('refs/') ? name : null
+}
+
+// What a push printed per "To <url>" block: the GitHub repository, the first branch it
+// updated, and whether it pushed more than that one branch (a second branch, a tag, another
+// ref): GitHub starts a run per ref then. Lines before the first To line (a fetch or pull
+// ahead of the push) are not the push.
+function pushBlocks(result: unknown): { repo: string | null; branch: string | null; more: boolean }[] {
+  const blocks: { repo: string | null; branch: string | null; more: boolean }[] = []
+  for (const line of outputText(result).split('\n')) {
+    // "git : To <url>" (PowerShell 5.1 decorates the first stderr record): a GitHub address after To counts too.
+    if (/^["']?To\s+\S/.test(line) || repoOfPushOutput(line)) {
+      blocks.push({ repo: repoOfPushOutput(line), branch: null, more: false })
+      continue
+    }
+    const last = blocks[blocks.length - 1]
+    if (!last) continue
+    const b = branchOfLine(line)
+    if (b === null) {
+      if (PUSHED_REF_RE.test(line)) last.more = true
+    } else if (last.branch === null) last.branch = b
+    else if (b !== last.branch) last.more = true
+  }
+  return blocks
+}
+
+// A push that updated several refs: the runs of all of them are this push's, not one branch's.
+function pushedMoreThanOne(result: unknown): boolean {
+  return pushBlocks(result).some(b => b.repo && b.more)
+}
+
 function branchOfPushOutput(result: unknown): string | null {
-  const text = outputText(result)
-  for (const line of text.split('\n')) {
-    if (/\[(?:new tag|deleted|rejected|remote rejected|up to date)\]/.test(line)) continue
-    const m = /^\s*[ +*!=-]?\s*(?:\[[^\]]+\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+([^\s"]+)/.exec(line)
-    if (m) return m[1]!.replace(/[',}\\]+$/, '').replace(/^refs\/heads\//, '')
+  const blocks = pushBlocks(result)
+  if (blocks.length) return blocks.find(b => b.repo && b.branch)?.branch ?? null
+  for (const line of outputText(result).split('\n')) {
+    const b = branchOfLine(line)
+    if (b) return b
   }
   return null
 }
 
-// The command with every quoted span turned into Q's of the same length: "git push"
-// inside a message or an echo is not a push, and a quoted path stays one token whose
-// place still matches the original text.
-const masked = (cmd: string) => cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, q => 'Q'.repeat(q.length))
+// A command is read with a small reader, not a regex: one walk over the text (a big heredoc
+// costs nothing) that knows quotes, comments, heredocs, $( ), ( ), function bodies and the
+// folder every cd and `git -C` leads to. Text that only mentions git push is not a push.
 
-// git at the start of a command (after ; && || | ( { or a PowerShell &), after env/time
-// and VAR=value prefixes (GIT_CONFIG_COUNT=1 ... git push), then its global options, then push.
-const PUSH_RE =
-  /(?:^|[;&|\n({])\s*(?:&\s*)?(?:(?:env|time|command|then|do)\s+)*(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*[\\/])?git(?:\.exe)?(?:\s+(?:-C\s+\S+|-c\s+\S+|--(?:git-dir|work-tree|namespace)\s+\S+|--\S+))*\s+push\b/
+// A folder the command computes ($d, $(pwd), cd -): not the chat's root.
+const NO_DIR = '\0'
+// Pushes and workflow starts read from one command: each costs a git remote get-url.
+const MAX_CMDS = 50
 
-function pushAt(cmd: string): number {
-  const m = PUSH_RE.exec(masked(cmd))
-  return m ? m.index + m[0].length : -1
-}
+// subs: the commands of the $( ) and backticks inside its double quotes.
+type Word = { v: string; q: boolean; x: boolean; subs?: string[] }
+type Tok = Word | { op: string }
+type PushCmd = { dir: string; remote: string | null; stop: boolean }
+type StartCmd = { dir: string; text: string; repo: string | null }
+type Reading = { pushes: PushCmd[]; dispatches: StartCmd[]; dirs: string[]; end: string }
 
-function isDispatch(cmd: string) {
-  // URLs sit in quotes, so this one reads the command as written.
-  return /\/actions\/workflows\/[^/\s]+\/dispatches|\/actions\/runs\/\d+\/(?:rerun|rerun-failed-jobs)|\/repos\/[\w.-]+\/[\w.-]+\/dispatches|\bgh(?:\.exe)?\s+workflow\s+run\b|\bgh(?:\.exe)?\s+run\s+rerun\b/.test(cmd)
-}
-
-// The folder of the push: the last `git -C <dir>` or `cd <dir>` before it.
-function dirOf(cmd: string, upto: number): string | null {
-  const text = masked(cmd).slice(0, upto < 0 ? cmd.length : upto)
-  const re = /\bgit(?:\.exe)?\s+-C\s+(\S+)|(?:^|[;&|\n(])\s*(?:cd(?:\s+\/d)?|Set-Location|Push-Location|sl|pushd)\s+(?:-Path\s+|-LiteralPath\s+)?([^\s;&|)]+)/gi
-  let last: { start: number; length: number } | null = null
-  for (let m = re.exec(text); m; m = re.exec(text)) {
-    const g = m[1] ?? m[2]!
-    last = { start: m.index + m[0].length - g.length, length: g.length }
+// The index after the } that closes a PowerShell hashtable whose { came just before `from`;
+// quoted text may hold braces.
+function hashEnd(cmd: string, from: number): number {
+  let depth = 1
+  let j = from
+  while (j < cmd.length && depth) {
+    const ch = cmd[j]!
+    if (ch === "'" || ch === '"') {
+      j += 1
+      while (j < cmd.length && cmd[j] !== ch) j += ch === '"' && cmd[j] === '`' ? 2 : 1
+    } else if (ch === '{') depth += 1
+    else if (ch === '}') depth -= 1
+    j += 1
   }
-  if (!last) return null
-  const raw = cmd.slice(last.start, last.start + last.length)
-  // A variable ($p, $PSScriptRoot) cannot be read from here.
-  if (/^\$/.test(raw)) return null
-  return winPath(raw)
+  return j
 }
 
-async function repoOfDir($: EngineInterface, dir: string | null): Promise<string | null> {
+// Interpreters that run a script given on their standard input.
+const SCRIPT_RUNNERS = new Set(['python', 'python3', 'py', 'node', 'ruby', 'perl', 'php', 'deno', 'bun'])
+
+// The command being read (the words since the last op) names an interpreter: a heredoc to it is a script.
+function runsScript(out: Tok[]): boolean {
+  let k = out.length
+  while (k > 0 && !('op' in out[k - 1]!)) k -= 1
+  return out.slice(k).some(t => !('op' in t) && !t.q && SCRIPT_RUNNERS.has(t.v.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.exe$/, '')))
+}
+
+// The index after the "))" of a shell arithmetic expression ($((1<<4)) or ((n++))) whose "((" starts
+// at `open`; -1 when it is a subshell in a subshell, a command in it (cd a; ...), or never closes.
+function arithEnd(cmd: string, open: number): number {
+  let depth = 0
+  // A real expression is short and shallow: a run of "(((" or a long text with no ")" would
+  // cost a walk to the end of the command for every "((" in it.
+  const stop = Math.min(cmd.length, open + 1000)
+  for (let j = open; j < stop; j += 1) {
+    const c = cmd[j]
+    if (c === '(') {
+      depth += 1
+      if (depth > 16) return -1
+    } else if (c === ')') {
+      depth -= 1
+      if (depth === 1) {
+        // The inner "(" closed: the outer one must close right after it.
+        if (cmd[j + 1] !== ')') return -1
+        // (The lookbehind keeps the word match from restarting inside a long identifier.)
+        return /[;\n`]|\$\(|(?<![\w.-])[A-Za-z_][\w.-]*[ \t]+[A-Za-z.\/~_-]/.test(cmd.slice(open + 2, j)) ? -1 : j + 2
+      }
+    }
+  }
+  return -1
+}
+
+// The index after the body of a heredoc that starts at `i`: the line holding only its end word.
+function heredocEnd(cmd: string, i: number, h: { end: string; tabs: boolean }): number {
+  while (i < cmd.length) {
+    const e = cmd.indexOf('\n', i)
+    const line = cmd.slice(i, e < 0 ? cmd.length : e).replace(/\r$/, '')
+    i = e < 0 ? cmd.length : e + 1
+    if ((h.tabs ? line.replace(/^\t+/, '') : line) === h.end) break
+  }
+  return i
+}
+
+// The index after the ")" that closes a $( ) whose "(" came just before `from`, or -1. Quotes,
+// comments and heredoc bodies inside it may hold parentheses and quotes of their own.
+function substEnd(cmd: string, from: number, ps: boolean): number {
+  const n = cmd.length
+  if (!ps && cmd[from] === '(') {
+    const a = arithEnd(cmd, from - 1)
+    if (a >= 0) return a
+  }
+  const heredocs: Array<{ end: string; tabs: boolean }> = []
+  let depth = 1
+  let i = from
+  while (i < n) {
+    const c = cmd[i]!
+    if (c === '\n') {
+      i += 1
+      for (const h of heredocs.splice(0)) i = heredocEnd(cmd, i, h)
+    } else if (c === "'") {
+      const j = cmd.indexOf("'", i + 1)
+      i = j < 0 ? n : j + 1
+    } else if (c === '"') {
+      i += 1
+      while (i < n && cmd[i] !== '"') {
+        if (cmd[i] === (ps ? '`' : '\\')) i += 2
+        else if (cmd[i] === '$' && cmd[i + 1] === '(') {
+          i = substEnd(cmd, i + 2, ps)
+          if (i < 0) return -1
+        } else i += 1
+      }
+      i += 1
+    } else if (c === (ps ? '`' : '\\')) i += 2
+    else if (c === '#' && (i === from || /[\s;&|()]/.test(cmd[i - 1]!))) {
+      while (i < n && cmd[i] !== '\n') i += 1
+    } else if (!ps && c === '<' && cmd[i + 1] === '<') {
+      // <<< is a here-string; << starts a heredoc whose body is text.
+      const m = cmd[i + 2] === '<' ? null : /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([^\s;|&()<>'"]+))/.exec(cmd.slice(i, i + 200))
+      if (m) heredocs.push({ end: m[2] ?? m[3] ?? m[4]!, tabs: m[1] === '-' })
+      i += m ? m[0].length : cmd[i + 2] === '<' ? 3 : 2
+    } else if (c === '(') {
+      depth += 1
+      i += 1
+    } else if (c === ')') {
+      depth -= 1
+      i += 1
+      if (!depth) return i
+    } else i += 1
+  }
+  return -1
+}
+
+// The words of a command, in order, with ops (; && || | & newline ( ) $( ` { } and a function
+// header "()") between them. v has its quotes and escapes removed; q: some part was quoted;
+// x: a variable or $( ) in it, so its value is not known here.
+function shellTokens(cmd: string, ps: boolean, depth = 0): Tok[] {
+  // PowerShell takes curly quotes as quotes and a no-break space as a blank (same length, same positions).
+  if (ps && /[ ‘-„]/.test(cmd)) {
+    cmd = cmd.replace(/[“-„]/g, '"').replace(/[‘-‛]/g, "'").replace(/ /g, ' ')
+  }
+  const out: Tok[] = []
+  const n = cmd.length
+  const heredocs: Array<{ end: string; tabs: boolean; script: boolean }> = []
+  let i = 0
+  let closes = true
+  const word = (): Word => {
+    let v = ''
+    let q = false
+    let x = false
+    const subs: string[] = []
+    while (i < n) {
+      const c = cmd[i]!
+      if (' \t\r\n;|&()<>'.includes(c)) break
+      if (ps && (c === '{' || c === '}')) break
+      if (c === '$' && cmd[i + 1] === '(') break
+      if (c === '`' && !ps) break
+      if (c === '\\' && !ps) {
+        const e = cmd[i + 1]
+        if (e === '\n') i += 2
+        // Only these escapes: a Windows path (C:\Users\x) keeps its backslashes.
+        else if (e !== undefined && ' "\'$`\\;&|()<>#'.includes(e)) {
+          v += e
+          q = true
+          i += 2
+        } else {
+          v += c
+          i += 1
+        }
+      } else if (c === '`') {
+        // PowerShell's escape character.
+        v += cmd[i + 1] ?? ''
+        q = true
+        i += 2
+      } else if (c === "'") {
+        const j = cmd.indexOf("'", i + 1)
+        const end = j < 0 ? n : j
+        v += cmd.slice(i + 1, end)
+        q = true
+        i = end + 1
+      } else if (c === '"') {
+        let j = i + 1
+        let s = ''
+        while (j < n && cmd[j] !== '"') {
+          const d = cmd[j]!
+          const e = cmd[j + 1]
+          if (!ps && d === '\\' && e !== undefined && '"\\$`\n'.includes(e)) {
+            if (e !== '\n') s += e
+            j += 2
+            continue
+          }
+          if (ps && d === '`' && e !== undefined) {
+            s += e
+            j += 2
+            continue
+          }
+          // "$(cat <<'EOF' ... EOF)": the command inside has quotes and a heredoc of its own.
+          if (d === '$' && e === '(' && closes) {
+            const k = substEnd(cmd, j + 2, ps)
+            if (k >= 0) {
+              s += cmd.slice(j, k)
+              // The command inside runs: it is read after this word.
+              subs.push(cmd.slice(j + 2, k - 1))
+              j = k
+              x = true
+              continue
+            }
+            // One that never closes: the others after it will not either (no walk to the end for each).
+            closes = false
+          }
+          // "`git push`": the same, closed by the next backtick that is not escaped.
+          if (!ps && d === '`') {
+            let k = j + 1
+            while (k < n && cmd[k] !== '`') k += cmd[k] === '\\' ? 2 : 1
+            if (k < n) {
+              s += cmd.slice(j, k + 1)
+              subs.push(cmd.slice(j + 1, k).replace(/\\([`$\\])/g, '$1'))
+              j = k + 1
+              x = true
+              continue
+            }
+          }
+          if ((d === '$' && e !== undefined && /[\w({?@*#!$-]/.test(e)) || (!ps && d === '`')) x = true
+          s += d
+          j += 1
+        }
+        v += s
+        q = true
+        i = j + 1
+      } else if (!ps && c === '$' && cmd[i + 1] === "'") {
+        // ANSI-C quoting $'it\'s': a backslash escapes the quote.
+        let j = i + 2
+        while (j < n && cmd[j] !== "'") {
+          const e = cmd[j + 1]
+          if (cmd[j] === '\\' && e !== undefined) {
+            v += '\'"\\'.includes(e) ? e : cmd[j] + e
+            j += 2
+          } else {
+            v += cmd[j]
+            j += 1
+          }
+        }
+        q = true
+        i = j + 1
+      } else if (c === '$') {
+        const e = cmd[i + 1]
+        if (e === '{') {
+          const k = cmd.indexOf('}', i)
+          // ${name} is $name with braces: keep the name so a variable set earlier is replaced.
+          const braced = k < 0 || k - i > 80 ? '' : cmd.slice(i, k + 1)
+          v += /^\$\{(?:env:)?\w+\}$/.test(braced) ? braced : '$'
+          i = k < 0 ? n : k + 1
+          x = true
+        } else {
+          if (e !== undefined && /[\w?@*#!$-]/.test(e)) x = true
+          i += 1
+          v += '$'
+        }
+      } else {
+        v += c
+        i += 1
+      }
+    }
+    return subs.length ? { v, q, x, subs } : { v, q, x }
+  }
+  while (i < n) {
+    const c = cmd[i]!
+    if (c === '\n') {
+      const at = out.length
+      out.push({ op: '\n' })
+      i += 1
+      // Heredoc bodies start on the next line: a script written to a file is not run.
+      const scripts: string[] = []
+      for (const h of heredocs.splice(0)) {
+        const from = i
+        let stop = n
+        while (i < n) {
+          const e = cmd.indexOf('\n', i)
+          const line = cmd.slice(i, e < 0 ? n : e).replace(/\r$/, '')
+          const here = i
+          i = e < 0 ? n : e + 1
+          if ((h.tabs ? line.replace(/^\t+/, '') : line) === h.end) {
+            stop = here
+            break
+          }
+        }
+        if (h.script) scripts.push(cmd.slice(from, stop))
+      }
+      // A script given to an interpreter on its input (python - <<EOF) runs: it is read as an argument.
+      if (scripts.length) out.splice(at, 0, { v: scripts.join('\n'), q: true, x: false })
+      continue
+    }
+    if (c === ' ' || c === '\t' || c === '\r') {
+      i += 1
+      continue
+    }
+    // A line continuation.
+    if (!ps && c === '\\' && cmd[i + 1] === '\n') {
+      i += 2
+      continue
+    }
+    if (ps && c === '`' && (cmd[i + 1] === '\n' || (cmd[i + 1] === '\r' && cmd[i + 2] === '\n'))) {
+      i += cmd[i + 1] === '\n' ? 2 : 3
+      continue
+    }
+    // A PowerShell block comment <# ... #>: an apostrophe in it opens no quote, git push in it runs nothing.
+    if (ps && c === '<' && cmd[i + 1] === '#') {
+      const e = cmd.indexOf('#>', i + 2)
+      i = e < 0 ? n : e + 2
+      continue
+    }
+    if (c === '#') {
+      while (i < n && cmd[i] !== '\n') i += 1
+      continue
+    }
+    // A PowerShell hashtable @{ ... } is data (-Headers @{...} before -Uri), not blocks to run.
+    if (ps && c === '@' && cmd[i + 1] === '{') {
+      i = hashEnd(cmd, i + 2)
+      out.push({ v: '@{}', q: true, x: false })
+      continue
+    }
+    // A PowerShell here-string: its body is text.
+    if (ps && c === '@' && (cmd[i + 1] === "'" || cmd[i + 1] === '"') && /^[ \t]*\r?\n/.test(cmd.slice(i + 2, i + 40))) {
+      const close = cmd.indexOf(`\n${cmd[i + 1]}@`, i + 2)
+      i = close < 0 ? n : close + 3
+      out.push({ v: '', q: true, x: false })
+      continue
+    }
+    // PowerShell's *> redirects every stream like >.
+    if (ps && c === '*' && cmd[i + 1] === '>') {
+      i += 1
+      continue
+    }
+    // A redirection takes the word after it (2>&1 and >&2 carry their target).
+    const r =/^(?:\d+|&)?(?:<<<|<<-|<<|>>|>&|>\||<&|>|<)/.exec(cmd.slice(i, i + 8))
+    if (r) {
+      i += r[0].length
+      const op = r[0].replace(/^(?:\d+|&)/, '')
+      if (op === '>&' || op === '<&') {
+        while (i < n && !' \t\r\n;|&()'.includes(cmd[i]!)) i += 1
+        continue
+      }
+      while (i < n && (cmd[i] === ' ' || cmd[i] === '\t')) i += 1
+      const target = word()
+      if ((op === '<<' || op === '<<-') && target.v) heredocs.push({ end: target.v, tabs: op === '<<-', script: runsScript(out) })
+      continue
+    }
+    if (c === '&' || c === '|') {
+      const two = cmd[i + 1] === c
+      out.push({ op: two ? c + c : c })
+      i += two ? 2 : 1
+      continue
+    }
+    if (c === ';') {
+      out.push({ op: ';' })
+      i += 1
+      continue
+    }
+    // ((n = 1<<4)): arithmetic, not a heredoc or commands.
+    if (!ps && c === '(' && cmd[i + 1] === '(' && (!out.length || 'op' in out[out.length - 1]!)) {
+      const a = arithEnd(cmd, i)
+      if (a >= 0) {
+        i = a
+        continue
+      }
+    }
+    if (c === '(') {
+      const m = /^\(\s*\)/.exec(cmd.slice(i, i + 40))
+      out.push({ op: m ? 'fn' : '(' })
+      i += m ? m[0].length : 1
+      continue
+    }
+    if (c === ')') {
+      out.push({ op: ')' })
+      i += 1
+      continue
+    }
+    if (c === '$' && cmd[i + 1] === '(') {
+      out.push({ op: '$(' })
+      // $((1<<4)): arithmetic, a value of unknown content like any $( ).
+      const a = !ps && cmd[i + 2] === '(' ? arithEnd(cmd, i + 1) : -1
+      if (a >= 0) out.push({ op: ')' })
+      i = a >= 0 ? a : i + 2
+      continue
+    }
+    if (c === '`' && !ps) {
+      out.push({ op: '`' })
+      i += 1
+      continue
+    }
+    if (ps && (c === '{' || c === '}')) {
+      out.push({ op: c })
+      i += 1
+      continue
+    }
+    const before = i
+    const w = word()
+    if (!w.q && (w.v === '{' || w.v === '}')) out.push({ op: w.v })
+    else if (i > before) {
+      out.push(w)
+      // out="$(git push)": the command inside the quotes is read like an unquoted $( ). Nested
+      // ones are read to a few levels, so a long chain of them costs no quadratic walk.
+      if (depth < 4) {
+        for (const s of w.subs ?? []) out.push({ op: '$(' }, ...shellTokens(s, ps, depth + 1), { op: ')' })
+      }
+    } else i += 1
+  }
+  return out
+}
+
+// Folds . and .. ("web/.." is the folder itself; the drive or the leading / stays).
+function foldDots(p: string, abs: boolean): string {
+  const out: string[] = []
+  // A UNC path (//srv/share) keeps its two leading slashes.
+  const s = slashed(p)
+  const unc = /^\/\/[^/]/.test(s)
+  for (const part of (unc ? s.slice(1) : s).split('/')) {
+    if (part === '.' || (part === '' && out.length)) continue
+    if (part === '..' && out.length > (abs ? 1 : 0) && out[out.length - 1] !== '..') out.pop()
+    else out.push(part)
+  }
+  return (unc ? '/' : '') + (out.join('/') || (abs ? '/' : ''))
+}
+
+// Where `cd to` leads from base: '' is the chat's root, a relative path is relative to it.
+function joinDir(base: string, to: string): string {
+  // A path this long is no folder: stop growing it (a thousand "-C a" would cost a quadratic walk).
+  if (base === NO_DIR || base.length + to.length > 2048) return NO_DIR
+  const p = winPath(to)
+  if (!p) return base
+  if (isAbs(p)) return foldDots(p, true)
+  return foldDots(base ? `${base}/${p}` : p, isAbs(base))
+}
+
+// Words a command may start with that only wrap the real one: the options (and counted
+// positionals) they take are skipped.
+const WRAPPERS: Record<string, { args: string[]; pos: number }> = {
+  env: { args: ['-u', '-C', '-S'], pos: 0 },
+  time: { args: [], pos: 0 },
+  command: { args: [], pos: 0 },
+  builtin: { args: [], pos: 0 },
+  exec: { args: ['-a'], pos: 0 },
+  nohup: { args: [], pos: 0 },
+  setsid: { args: [], pos: 0 },
+  stdbuf: { args: [], pos: 0 },
+  nice: { args: ['-n'], pos: 0 },
+  sudo: { args: ['-u', '-g', '-C', '-p', '-h', '-r', '-t'], pos: 0 },
+  doas: { args: ['-u', '-C'], pos: 0 },
+  timeout: { args: ['-s', '-k'], pos: 1 },
+  xargs: { args: ['-I', '-n', '-L', '-P', '-d', '-E', '-s', '-a'], pos: 0 },
+}
+const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!'])
+// Builtins that set variables: export d=sub, declare -x d=sub, local d=sub.
+const DECLARE_WORDS = new Set(['export', 'declare', 'typeset', 'local', 'readonly'])
+// Common parameters of a PowerShell cmdlet that take a value (-ErrorAction Stop): the value is not the folder.
+const PS_VALUED = /^-(?:erroraction|ea|warningaction|wa|informationaction|ia|errorvariable|ev|warningvariable|wv|informationvariable|iv|outvariable|ov|outbuffer|ob|pipelinevariable|pv|stackname)$/i
+
+// gh given a GitHub Enterprise host (GH_HOST, -R host/owner/name, a URL): api.github.com knows
+// nothing of it, and the chat's own repository is not the one it starts a run in.
+function otherHost(text: string, ghHost?: string, ghRepo?: string): boolean {
+  const github = (h: string) => /^(?:www\.)?github\.com$/i.test(h)
+  if (ghHost && !github(ghHost)) return true
+  // -R is case-sensitive: gh workflow run takes -r for a branch (feature/a/b).
+  const flag = /(?:^|\s)(?:-R|--repo)[\s=]+["']?(\S+)/.exec(text)?.[1]
+  for (const r of [flag, ghRepo]) {
+    const host = r ? /^(?:https?:\/\/)?(?:([^/]+)\/)?[^/]+\/[^/]+/i.exec(r)?.[1] : undefined
+    if (host && !github(host)) return true
+  }
+  return false
+}
+const CD_WORDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'pushd', 'push-location', 'popd', 'pop-location'])
+// Programs that carry a URL to GitHub's API on their command line.
+const URL_PROGRAMS = new Set(['gh', 'curl', 'wget', 'http', 'https', 'xh', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'python', 'python3', 'py', 'node', 'ruby', 'perl', 'php', 'deno', 'bun'])
+// A run or job id may be a variable ($id, ${RUN}, {} of xargs, $(gh run list ...)): not only digits.
+// The three id alternatives start with different characters, so nothing is tried twice.
+const ANY_ID = String.raw`(?:[^/\s$]|\$(?!\()|\$\([^)]*\))+`
+const DISPATCH_URL = new RegExp(String.raw`(?:^|[\s"'/])(?:actions/workflows/[^/\s]+/dispatches|actions/runs/${ANY_ID}/(?:rerun|rerun-failed-jobs)|actions/jobs/${ANY_ID}/rerun|repos/[\w.-]+/[\w.-]+/dispatches)`)
+
+// The words of a command line a program was given, back as text to read again (one word is
+// the whole line already: cmd /c "cd x && git push").
+const rejoin = (ws: Word[]) =>
+  ws.length === 1 ? ws[0]!.v : ws.map(w => (w.q ? `"${w.v.replace(w.x ? /[`"]/g : /[`"$]/g, '`$&')}"` : w.v)).join(' ')
+
+// Parameters of Start-Process: those that take a value, and the switches (-Wait ...).
+const START_VALUED = ['filepath', 'argumentlist', 'workingdirectory', 'verb', 'windowstyle', 'redirectstandardinput', 'redirectstandardoutput', 'redirectstandarderror', 'credential', 'environment']
+const START_PARAMS = [...START_VALUED, 'wait', 'nonewwindow', 'passthru', 'usenewenvironment', 'loaduserprofile']
+
+// The name of a Start-Process parameter, whole or shortened (-Work), as one of START_PARAMS.
+function startParam(w: Word, names: string[]): string | undefined {
+  const n = !w.q && w.v.startsWith('-') ? w.v.slice(1).toLowerCase() : ''
+  if (n === 'args') return 'argumentlist'
+  // One or two letters (-q, -C) are more likely the options of the program started.
+  const hits = n.length >= 3 ? names.filter(f => f.startsWith(n)) : []
+  return hits.length === 1 ? hits[0] : undefined
+}
+
+// What `start` (cmd) or Start-Process runs, and in which folder (null: the same one).
+function launched(args: Word[]): { text: string; dir: string | null } {
+  let dir: string | null = null
+  if (args.some(w => startParam(w, START_PARAMS))) {
+    // Start-Process: a file path, its -ArgumentList (a list "push","-q" or one string), -WorkingDirectory.
+    let file = ''
+    let list = ''
+    for (let k = 0; k < args.length; k += 1) {
+      const w = args[k]!
+      const p = startParam(w, START_VALUED)
+      const next = args[k + 1]
+      if (p && next) {
+        k += 1
+        if (p === 'filepath') file = next.q && /\s/.test(next.v) ? `"${next.v}"` : next.v
+        else if (p === 'argumentlist') list = next.x ? '$' : /\s/.test(next.v) ? next.v : next.v.split(',').join(' ')
+        else if (p === 'workingdirectory') dir = next.x ? NO_DIR : next.v
+      } else if (!file && !w.v.startsWith('-')) file = w.q && /\s/.test(w.v) ? `"${w.v}"` : w.v
+    }
+    return { text: `${file} ${list}`, dir }
+  }
+  // cmd: start ["title"] [/d folder] [/wait ...] command
+  let k = args[0]?.q ? 1 : 0
+  for (; k < args.length; k += 1) {
+    const w = args[k]!
+    if (w.q || !/^\/{1,2}[A-Za-z]/.test(w.v)) break
+    const v = w.v.replace(/^\/{1,2}/, '')
+    if (/^d$/i.test(v)) {
+      const next = args[++k]
+      dir = !next || next.x ? NO_DIR : next.v
+    } else if (/^d./i.test(v)) dir = v.slice(1)
+    else if (/^(?:node|affinity)$/i.test(v)) k += 1
+  }
+  return { text: rejoin(args.slice(k)), dir }
+}
+
+// `$deploy = {` or `$deploy={`: the block is stored in a variable, not run here.
+function storesBlock(words: Word[]): boolean {
+  const [a, b] = words
+  if (!a) return false
+  if (words.length === 1) return /^\$\w+=$/.test(a.v)
+  return words.length === 2 && !!b && !b.q && b.v === '=' && /^\$\w+$/.test(a.v)
+}
+
+// A dry run (--dry-run, or -n of git push) named in text the reader cannot unwrap (a script, a
+// variable holding git): git prints the same ref lines as for a real push, so the flag is the
+// only sign. --dry-run counts anywhere (a script takes it too), -n only after "push" when git is named.
+function dryRunText(cmd: string, ps: boolean): boolean {
+  let pushed = false
+  let git = false
+  const toks = shellTokens(cmd, ps)
+  for (const t of toks) if (!('op' in t) && t.v.split(/[\s,]+/).some(p => /^git(?:\.exe)?$/i.test(p.replace(/^.*[\\/]/, '')))) git = true
+  // A script run with --dry-run (or -WhatIf, -DryRun) is a dry run whatever it calls inside; DRY_RUN=1
+  // only counts when the command does not name git, which ignores it and pushes for real.
+  let soft = false
+  let gitHere = false
+  for (const t of toks) {
+    if ('op' in t) {
+      if (soft && !gitHere) return true
+      pushed = soft = gitHere = false
+      continue
+    }
+    for (const p of t.v.split(/[\s,]+/)) {
+      if (/^git(?:\.exe)?$/i.test(p.replace(/^.*[\\/]/, ''))) gitHere = true
+      if (p === 'push') pushed = true
+      // A script's own flag (deploy.py --dry-run, ship.ps1 -DryRun) passes it on to git push.
+      else if (/^(?:--dry-run|-dry-?run)$/i.test(p) || (ps && /^-whatif$/i.test(p))) return true
+      else if (/^DRY_?RUN=(?:1|true|yes)$/i.test(p)) soft = true
+      else if (pushed && git && /^-[a-z]*n[a-z]*$/.test(p)) return true
+    }
+  }
+  return soft && !gitHere
+}
+
+// Programs that only print or search text: what they show may be a push transcript (a README,
+// test source) with no push behind it.
+const VIEWERS = new Set(['cat', 'bat', 'type', 'head', 'tail', 'less', 'more', 'nl', 'tac', 'wc', 'sort', 'uniq', 'cut', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'findstr', 'sed', 'echo', 'printf', 'ls', 'dir', 'cd', 'pushd', 'popd', 'pwd', 'true', 'get-content', 'gc', 'select-string', 'sls', 'select-object', 'select', 'where-object', 'write-output', 'write-host', 'out-string', 'get-childitem', 'gci', 'set-location', 'sl',
+  // More printers: a program that only prints a file or a web page, or filters text. The commands
+  // inside a pipeline or a { } block are read on their own (a push there still counts).
+  'awk', 'gawk', 'mawk', 'jq', 'yq', 'tee', 'tr', 'rev', 'fold', 'fmt', 'column', 'paste', 'diff', 'cmp', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'zcat', 'bzcat', 'xzcat', 'unzip', 'curl', 'wget', 'http', 'xh',
+  'foreach-object', 'foreach', '%', '?', 'format-list', 'fl', 'format-table', 'ft', 'out-host', 'tee-object', 'measure-object', 'sort-object', 'convertfrom-json', 'convertto-json', 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm', 'get-clipboard'])
+const GIT_VIEWS = new Set(['show', 'log', 'diff', 'blame', 'grep', 'reflog', 'cat-file', 'status', 'ls-files', 'shortlog', 'stash', 'notes', 'format-patch', 'rev-parse', 'rev-list', 'describe', 'ls-tree', 'show-ref', 'branch', 'tag', 'config'])
+
+// True when every command of the text is one of those: it cannot have pushed anything. Any
+// word not known leaves it false.
+function readsOnly(cmd: string, ps: boolean): boolean {
+  let mode: '' | 'git' | 'ok' = ''
+  let skip = false
+  let seen = false
+  for (const t of shellTokens(cmd, ps)) {
+    if ('op' in t) {
+      if (mode === 'git') return false
+      mode = ''
+      skip = false
+      continue
+    }
+    if (mode === 'ok') continue
+    if (mode === 'git') {
+      // git -C <dir> log: the options before the subcommand, and what they take.
+      if (skip) skip = false
+      else if (/^-[Cc]$|^--(?:git-dir|work-tree|namespace)$/.test(t.v)) skip = true
+      else if (!t.v.startsWith('-')) {
+        if (!GIT_VIEWS.has(t.v)) return false
+        mode = 'ok'
+      }
+      continue
+    }
+    if (!ps && /^[A-Za-z_]\w*=/.test(t.v)) continue
+    const w = t.v.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase()
+    // { $_ } in a pipeline just prints the item (a word after it, as in `$_ = git push`, is read on).
+    if (ps && /^\$(?:_|psitem)(?:\.\w+)*$/.test(w)) {
+      seen = true
+      continue
+    }
+    if (w === 'git') mode = 'git'
+    else if (VIEWERS.has(w)) mode = 'ok'
+    else return false
+    seen = true
+  }
+  return seen && mode !== 'git'
+}
+
+// Every git push and every workflow start of a command, each with the folder it runs in.
+// start: the folder the command begins in.
+function readShell(cmd: string, ps: boolean, depth = 0, start = ''): Reading {
+  const res: Reading = { pushes: [], dispatches: [], dirs: [], end: start }
+  let cwd = start
+  let words: Word[] = []
+  const stack: Array<{ op: string; saved: string; words: Word[] }> = []
+  const dirStack: string[] = []
+  // A function header was read: its body is defined here, not run.
+  let func = false
+  let skip = 0
+  const note = (d: string) => {
+    if (d && d !== NO_DIR && res.dirs.length < 8 && !res.dirs.includes(d)) res.dirs.push(d)
+  }
+  const merge = (r: Reading) => {
+    res.pushes.push(...r.pushes.slice(0, Math.max(0, MAX_CMDS - res.pushes.length)))
+    res.dispatches.push(...r.dispatches.slice(0, Math.max(0, MAX_CMDS - res.dispatches.length)))
+    for (const d of r.dirs) note(d)
+  }
+
+  const gitCmd = (args: Word[], env: Map<string, string>) => {
+    let dir = cwd
+    let gd = env.get('GIT_DIR')
+    let wt = env.get('GIT_WORK_TREE')
+    const val = (w: Word | undefined) => (!w || w.x ? NO_DIR : w.v)
+    let j = 0
+    for (; j < args.length; j += 1) {
+      const v = args[j]!.v
+      if (v === '-C') {
+        const t = args[++j]
+        dir = !t || t.x ? NO_DIR : joinDir(dir, t.v)
+      } else if (v === '-c' || v === '--namespace' || v === '--exec-path') j += 1
+      else if (v === '--git-dir') gd = val(args[++j])
+      else if (v === '--work-tree') wt = val(args[++j])
+      else if (v.startsWith('--git-dir=')) gd = args[j]!.x ? NO_DIR : v.slice(10)
+      else if (v.startsWith('--work-tree=')) wt = args[j]!.x ? NO_DIR : v.slice(12)
+      else if (!v.startsWith('-') || v === '-') break
+    }
+    if (wt !== undefined) dir = wt === NO_DIR ? NO_DIR : joinDir(dir, wt)
+    else if (gd !== undefined) dir = gd === NO_DIR ? NO_DIR : joinDir(dir, gd.replace(/(?:^|[\\/])\.git[\\/]*$/, ''))
+    const sub = args[j]
+    if (sub?.v !== 'push' || sub.x) return
+    // Flags of the push itself: -n / --dry-run and --help send nothing to GitHub.
+    let stop = false
+    let remote: string | null = null
+    let rest = false
+    // Deleting a branch starts no run: --delete, -d, or only :ref refspecs.
+    let del = false
+    const refs: string[] = []
+    for (let m = j + 1; m < args.length; m += 1) {
+      const w = args[m]!
+      const v = w.v
+      if (!rest && v === '--') rest = true
+      else if (!rest && v.startsWith('--')) {
+        const eq = v.indexOf('=')
+        const name = eq < 0 ? v : v.slice(0, eq)
+        if (name === '--dry-run' || name === '--help') stop = true
+        else if (name === '--delete') del = true
+        else if (name === '--repo') remote = eq < 0 ? val(args[++m]) : w.x ? NO_DIR : v.slice(eq + 1)
+        else if (eq < 0 && (name === '--push-option' || name === '--receive-pack' || name === '--exec' || name === '--recurse-submodules')) m += 1
+      } else if (!rest && v.length > 1 && v.startsWith('-')) {
+        // Short flags may be glued (-vn); -o takes a value.
+        for (let q = 1; q < v.length && /[A-Za-z]/.test(v[q]!); q += 1) {
+          if (v[q] === 'n' || v[q] === 'h') stop = true
+          else if (v[q] === 'd') del = true
+          else if (v[q] === 'o') {
+            if (q === v.length - 1) m += 1
+            break
+          }
+        }
+      } else if (remote === null) remote = w.x ? NO_DIR : v
+      else refs.push(v)
+    }
+    if (del || (refs.length && refs.every(r => r.startsWith(':')))) stop = true
+    // A command with thousands of pushes is no real command: read the first ones only.
+    if (res.pushes.length < MAX_CMDS) res.pushes.push({ dir, remote, stop })
+    note(dir)
+  }
+
+  const moveDir = (prog: string, args: Word[]) => {
+    if (prog === 'popd' || prog === 'pop-location') {
+      cwd = dirStack.pop() ?? NO_DIR
+      note(cwd)
+      return
+    }
+    if (prog === 'pushd' || prog === 'push-location') dirStack.push(cwd)
+    // In PowerShell any -Switch (-PassThru, -Path, -LiteralPath) is a parameter, not the folder.
+    // -ErrorAction Stop skips its value; -Path:C:\x names the folder in one word.
+    let t: Word | undefined
+    for (let m = 0; m < args.length && !t; m += 1) {
+      const a = args[m]!
+      const glued = ps ? /^-(?:path|literalpath|lp):([\s\S]*)$/i.exec(a.v) : null
+      if (glued) t = { v: glued[1]!, q: true, x: a.x }
+      else if (ps && !a.q && PS_VALUED.test(a.v)) m += 1
+      else if (a.q || !(/^(?:-p|-l|-e|-@|--|\/d|-path|-literalpath)$/i.test(a.v) || (ps && /^-[a-z]\w*$/i.test(a.v)))) t = a
+    }
+    // A bare cd goes home in a shell; in PowerShell it stays.
+    if (!t) cwd = ps ? cwd : joinDir(cwd, '~')
+    else cwd = t.x || t.v === '-' ? NO_DIR : joinDir(cwd, t.v)
+    note(cwd)
+  }
+
+  // Variables the command set earlier ($d = "C:\x" in PowerShell, d=/c/x in a shell): a word
+  // that is just that variable has its value.
+  const vars = new Map<string, string>()
+  const varKey = (name: string) => (ps ? name.toLowerCase() : name)
+  // The home folder is known without being set here ($HOME, $env:USERPROFILE); winPath expands ~.
+  for (const name of ps ? ['home', 'env:home', 'env:userprofile'] : ['HOME', 'USERPROFILE']) vars.set(name, '~')
+  // What the commands after `export X=1` or `$env:X = 1` get in their environment (PowerShell names are upper-cased).
+  const exported = new Map<string, string>()
+  const setEnv = (name: string, val: string | null) => {
+    const m = ps ? /^env:(\w+)$/i.exec(name) : null
+    if (!m) return
+    if (val === null) exported.delete(m[1]!.toUpperCase())
+    else exported.set(m[1]!.toUpperCase(), val)
+  }
+  // PowerShell names a variable of the environment $env:NAME.
+  // ${name} is $name with braces.
+  const varOne = ps ? /^\$(?:\{((?:env:)?\w+)\}|((?:env:)?\w+))$/i : /^\$(?:\{(\w+)\}|(\w+))$/
+  const varAll = ps ? /\$(?:\{((?:env:)?\w+)\}|((?:env:)?\w+))/gi : /\$(?:\{(\w+)\}|(\w+))/g
+  const subst = (w: Word): Word => {
+    const m = w.x ? varOne.exec(w.v) : null
+    const val = m ? vars.get(varKey((m[1] ?? m[2])!)) : undefined
+    if (w.x && !m) {
+      // "…/repos/$repo/…": a word with variables inside has a value when every one is known.
+      let known = true
+      const v = w.v.replace(varAll, (s, braced: string | undefined, bare: string | undefined) => {
+        const k = vars.get(varKey((braced ?? bare)!))
+        if (k === undefined) known = false
+        return k ?? s
+      })
+      return known && v !== w.v && !/\$[\w({?@*#!$-]/.test(v) ? { v, q: w.q, x: false } : w
+    }
+    return val === undefined ? w : { v: val, q: w.q, x: false }
+  }
+  // export d=sub, declare -x d=sub, local d=sub: the variable is set; export (or -x) also hands it
+  // to the commands that follow (GH_REPO for gh).
+  const declare = (kind: string, args: Word[]) => {
+    let out = kind === 'export'
+    for (const w of args) {
+      if (!w.q && /^[-+]\w+$/.test(w.v)) {
+        if (w.v.startsWith('-') && w.v.includes('x')) out = true
+        continue
+      }
+      const a = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w.v)
+      if (!a) continue
+      if (w.x) vars.delete(a[1]!)
+      else vars.set(a[1]!, a[2]!)
+      if (out) exported.set(a[1]!, w.x ? NO_DIR : a[2]!)
+    }
+  }
+  const simple = (all: Word[]) => {
+    // PowerShell: $v = value, $v=value, $v += more, $v = command args.
+    // $env:NAME is a variable too (kept as "env:name"): the programs started later see it.
+    const head = ps ? /^\$((?:env:)?\w+)(?:([+\-*/%]?=)([\s\S]*))?$/i.exec(all[0]!.v) : null
+    const spaced = head && !head[2] && all[1] && !all[1].q ? /^[+\-*/%]?=$/.exec(all[1].v) : null
+    if (head && (head[2] || spaced)) {
+      const op = head[2] ?? spaced![0]
+      const rest = head[2] ? (head[3] ? [{ v: head[3], q: all[0]!.q, x: head[3].includes('$') }, ...all.slice(1)] : all.slice(1)) : all.slice(2)
+      const one = rest.length === 1 ? subst(rest[0]!) : null
+      // One plain value ("C:\x", a path) is remembered; a command name (Get-Location), a
+      // longer expression or += leaves the value unknown, never the old one.
+      if (op === '=' && one && !one.x && (one.q || !/^[A-Za-z][\w-]*$/.test(one.v))) {
+        vars.set(varKey(head[1]!), one.v)
+        setEnv(head[1]!, one.v)
+      } else {
+        vars.delete(varKey(head[1]!))
+        setEnv(head[1]!, null)
+        // $r = git push ...: what follows = is a command that runs here.
+        if (op === '=' && rest.length) simple(rest)
+      }
+      return
+    }
+    const ws = all.map(subst)
+    const env = new Map<string, string>(exported)
+    const assigned: Array<[string, string | null]> = []
+    // env -C dir / --chdir=dir: the folder the wrapped command runs in.
+    let wd: string | null = null
+    let k = 0
+    for (; k < ws.length; k += 1) {
+      const w = ws[k]!
+      const a = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w.v)
+      if (a) {
+        env.set(a[1]!, w.x ? NO_DIR : a[2]!)
+        assigned.push([a[1]!, w.x ? null : a[2]!])
+        continue
+      }
+      if (w.q || w.x) break
+      if (!ps && DECLARE_WORDS.has(w.v)) {
+        declare(w.v, ws.slice(k + 1))
+        return
+      }
+      const f = w.v.toLowerCase()
+      if (SHELL_KEYWORDS.has(f)) continue
+      const spec = WRAPPERS[f]
+      if (!spec) break
+      let j = k + 1
+      while (j < ws.length && !ws[j]!.q && ws[j]!.v.startsWith('-')) {
+        const o = ws[j]!
+        const dir = f === 'env' ? (/^(?:-C|--chdir)$/.test(o.v) ? ws[j + 1] : o.v.startsWith('--chdir=') ? { ...o, v: o.v.slice(8) } : undefined) : undefined
+        if (dir) wd = dir.x ? NO_DIR : joinDir(wd ?? cwd, dir.v)
+        j += spec.args.includes(o.v) || (f === 'env' && o.v === '--chdir') ? 2 : 1
+      }
+      k = j + spec.pos - 1
+    }
+    const p = ws[k]
+    // A line of assignments only (d=/c/x): the variables stay for the next commands.
+    if (!p && !ps) for (const [name, val] of assigned) val === null ? vars.delete(name) : vars.set(name, val)
+    if (!p || p.x) return
+    const prog = p.v.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.exe$/, '')
+    const args = ws.slice(k + 1)
+    // The wrapped command runs in the folder of env -C; the next one does not.
+    const outer = cwd
+    if (wd !== null) cwd = wd
+    if (CD_WORDS.has(prog)) moveDir(prog, args)
+    else if (prog === 'git') gitCmd(args, env)
+    else if (prog === 'export' && !ps) {
+      // export NAME=value: the programs started later see it (gh reads GH_REPO).
+      for (const w of args) {
+        const a = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(w.v)
+        if (a) w.x ? exported.delete(a[1]!) : exported.set(a[1]!, a[2]!)
+      }
+    } else {
+      const text = args.map(w => w.v).join(' ')
+      // gh takes -R / --repo before the subcommand too (gh workflow -R o/n run ci.yml).
+      const repoFlag = (w: Word | undefined) => !!w && !w.q && /^(?:-R|--repo)$/.test(w.v)
+      const sub = prog === 'gh' ? args.filter((w, m) => !(repoFlag(w) || repoFlag(args[m - 1]) || (!w.q && w.v.startsWith('--repo=')))) : args
+      const a0 = sub[0]?.v
+      const a1 = sub[1]?.v
+      // gh workflow run --help only prints the usage.
+      const help = args.some(w => !w.q && (w.v === '--help' || w.v === '-h'))
+      if ((prog === 'gh' && !help && ((a0 === 'workflow' && a1 === 'run') || (a0 === 'run' && a1 === 'rerun'))) || (URL_PROGRAMS.has(prog) && DISPATCH_URL.test(text))) {
+        const gh = env.get('GH_REPO') ?? (ps ? vars.get('env:gh_repo') : exported.get('GH_REPO'))
+        // A repository the URL spells with a variable ($repo) that is not known: not the chat's.
+        const dir = args.some(w => w.x && /repos\/\S*\$/.test(w.v)) ? NO_DIR : cwd
+        if (res.dispatches.length < MAX_CMDS && !(prog === 'gh' && otherHost(text, env.get('GH_HOST'), gh))) {
+          res.dispatches.push({ dir, text, repo: gh && REPO_RE.test(gh) ? gh : null })
+        }
+        note(cwd)
+      }
+      // A shell given a script on its command line: read the script.
+      if (depth < 3) {
+        if (['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(prog)) {
+          const c = args.findIndex(w => /^-[a-z]*c[a-z]*$/.test(w.v))
+          if (c >= 0 && args[c + 1]) merge(readShell(args[c + 1]!.v, false, depth + 1, cwd))
+        } else if (prog === 'powershell' || prog === 'pwsh') {
+          const c = args.findIndex(w => /^-c(?:ommand)?$/i.test(w.v))
+          // pwsh -WorkingDirectory dir (-wd) starts the command in that folder.
+          const wd = c >= 0 ? args.findIndex((w, j) => j < c && /^-(?:wd|work\w*)$/i.test(w.v)) : -1
+          const at = wd >= 0 && args[wd + 1] ? (args[wd + 1]!.x ? NO_DIR : joinDir(cwd, args[wd + 1]!.v)) : cwd
+          if (c >= 0) merge(readShell(args.slice(c + 1).map(w => w.v).join(' '), true, depth + 1, at))
+        } else if (prog === 'eval') merge(readShell(text, false, depth + 1, cwd))
+        // Programs that run a command line given to them: cmd /c, start, Start-Process, iex.
+        else if (ps && (prog === 'invoke-expression' || prog === 'iex')) merge(readShell(rejoin(args), true, depth + 1, cwd))
+        else if (prog === 'cmd') {
+          const c = args.findIndex(w => !w.q && /^\/{1,2}[ck]$/i.test(w.v))
+          if (c >= 0) merge(readShell(rejoin(args.slice(c + 1)), true, depth + 1, cwd))
+        } else if (prog === 'wsl') {
+          // wsl [-d distro] [-u user] [--cd dir] [-e] command ...
+          let j = 0
+          // --cd dir starts the command in that folder (/mnt/c/x is C:/x).
+          let at = cwd
+          while (j < args.length && !args[j]!.q && args[j]!.v.startsWith('-')) {
+            const f = args[j]!.v
+            if (f === '--cd' && args[j + 1]) at = args[j + 1]!.x ? NO_DIR : joinDir(cwd, args[j + 1]!.v)
+            j += /^(?:-d|--distribution|-u|--user|--cd)$/.test(f) ? 2 : 1
+            if (f === '-e' || f === '--exec' || f === '--') break
+          }
+          // Quoted words stay quoted (bash -c "cd x && git push" is one word, not three).
+          const line = args.length - j === 1 ? args[j]!.v : args.slice(j).map(w => (!w.q ? w.v : w.x ? `"${w.v.replace(/["\\`]/g, '\\$&')}"` : `'${w.v.replace(/'/g, `'\\''`)}'`)).join(' ')
+          if (j < args.length) merge(readShell(line, false, depth + 1, at))
+        } else if (prog === 'start' || prog === 'start-process' || prog === 'saps') {
+          const l = launched(args)
+          merge(readShell(l.text, true, depth + 1, l.dir === null ? cwd : l.dir === NO_DIR ? NO_DIR : joinDir(cwd, l.dir)))
+        }
+      }
+    }
+    if (wd !== null) cwd = outer
+  }
+  const run = () => {
+    if (words.length) simple(words)
+    words = []
+  }
+
+  for (const t of shellTokens(cmd, ps)) {
+    if (skip) {
+      if ('op' in t) {
+        if (t.op === '{' || t.op === '(' || t.op === '$(') skip += 1
+        else if (t.op === '}' || t.op === ')') skip -= 1
+      }
+      continue
+    }
+    if (!('op' in t)) {
+      func = false
+      words.push(t)
+      continue
+    }
+    const op = t.op
+    const open = op === '$(' || op === '(' || (op === '`' && stack[stack.length - 1]?.op !== '`')
+    if (op === 'fn') {
+      if (words.length === 1 || (words.length === 2 && words[0]!.v === 'function')) {
+        func = true
+        words = []
+      }
+    } else if ((op === '{' || op === '(') && (func || words[0]?.v === 'function' || (op === '{' && storesBlock(words)))) {
+      func = false
+      words = []
+      skip = 1
+    } else if (open) {
+      // A command inside: its cd does not move the outer one.
+      stack.push({ op, saved: cwd, words })
+      words = []
+    } else if (op === ')' || op === '`') {
+      const top = stack[stack.length - 1]
+      // A ")" with nothing open ends a case pattern.
+      if (!top) words = []
+      else if (!(op === ')' && top.op === '`')) {
+        // -Uri ("https://..."): a lone quoted text in parentheses is the argument itself.
+        const lone = ps && top.op === '(' && top.words.length && words.length === 1 && words[0]!.q && !words[0]!.x ? words[0] : undefined
+        run()
+        stack.pop()
+        cwd = top.saved
+        words = top.words
+        // The inner command's output stands in the outer one as a word of unknown value.
+        const last = words[words.length - 1]
+        if (lone) words.push(lone)
+        else if ((top.op !== '(' || words.length) && !(last && /^[A-Za-z_]\w*=/.test(last.v))) words.push({ v: '$', q: false, x: true })
+      }
+    } else run()
+  }
+  run()
+  note(cwd)
+  res.end = cwd
+  return res
+}
+
+// The GitHub repository a remote of the repository in `dir` points at.
+// `push`: where a push goes (its pushurl, else its url), not where a fetch comes from. A null
+// remote is the one a push with no name goes to.
+async function repoOfDir($: EngineInterface, dir: string | null, remote: string | null = 'origin', push = false): Promise<string | null> {
+  // A folder or a remote the command computes: guessing the chat's repository would be wrong.
+  if (dir === NO_DIR || remote === NO_DIR) return null
   let cwd = dir ?? ''
-  if (!cwd || !/^([A-Za-z]:|\/)/.test(cwd)) {
+  if (!cwd || !isAbs(cwd)) {
     const root = await $.session.root().catch(() => '')
-    cwd = cwd ? `${root}/${cwd}` : root
+    cwd = cwd ? normPath(`${root}/${cwd}`) : root
   }
   if (!cwd) return null
-  const out = await $.process.run(['git', '-C', cwd, 'remote', 'get-url', 'origin']).catch(() => null)
+  const name = remote ?? (await pushRemoteOf($, cwd)) ?? 'origin'
+  const out = await $.process.run(['git', '-C', cwd, 'remote', 'get-url', ...(push ? ['--push'] : []), name]).catch(() => null)
   if (!out || out.exitCode !== 0) return null
-  return repoInText(String(out.stdout).trim())
+  // A remote with several push urls prints one per line: the first one on GitHub.
+  for (const line of String(out.stdout).split('\n')) {
+    const repo = repoInText(await githubUrl($, line.trim()))
+    if (repo) return repo
+  }
+  return null
+}
+
+// The remote a push with no name goes to: branch.<b>.pushRemote, remote.pushDefault, then the
+// branch's own remote (git's order). Null: origin.
+async function pushRemoteOf($: EngineInterface, cwd: string): Promise<string | null> {
+  const run = (args: string[]) => $.process.run(['git', '-C', cwd, ...args]).catch(() => null)
+  const cfg = await run(['config', '--get-regexp', '^(remote\\.pushdefault|branch\\..*\\.(pushremote|remote))$'])
+  if (!cfg || cfg.exitCode !== 0) return null
+  const conf = new Map<string, string>()
+  for (const line of String(cfg.stdout).split('\n')) {
+    const m = /^(\S+)\s+(\S+)\s*$/.exec(line)
+    if (m && !conf.has(m[1]!)) conf.set(m[1]!, m[2]!)
+  }
+  let branch = ''
+  if ([...conf.keys()].some(k => k.startsWith('branch.'))) {
+    const head = await run(['symbolic-ref', '--short', '-q', 'HEAD'])
+    branch = head && head.exitCode === 0 ? String(head.stdout).trim() : ''
+  }
+  const ok = (v: string | undefined) => (v && /^\w[\w./-]*$/.test(v) ? v : null)
+  return ok(branch ? conf.get(`branch.${branch}.pushremote`) : undefined) ?? ok(conf.get('remote.pushdefault')) ?? ok(branch ? conf.get(`branch.${branch}.remote`) : undefined)
+}
+
+// An ssh Host alias for GitHub (git@github-work:o/r.git, with HostName github.com in
+// ~/.ssh/config) names no GitHub in the URL: `ssh -G` says where the alias really goes.
+const sshGithub = new Set<string>()
+async function isGithubHost($: EngineInterface, host: string): Promise<boolean> {
+  if (!/^\w[\w.-]*$/.test(host)) return false
+  if (sshGithub.has(host.toLowerCase())) return true
+  const out = await $.process.run(['ssh', '-G', host]).catch(() => null)
+  const name = out && out.exitCode === 0 ? /^hostname[ \t]+(\S+)/im.exec(String(out.stdout))?.[1] : undefined
+  if (!name || !/^(?:ssh\.)?github\.com$/i.test(name)) return false
+  if (sshGithub.size > 100) sshGithub.clear()
+  sshGithub.add(host.toLowerCase())
+  return true
+}
+
+// The host of an ssh or scp-style URL; a http(s) URL has none here.
+const SSH_HOST = /^(?:ssh:\/\/)?(?:[^@\s/]+@)?(\w[\w.-]*)(?::(?!\/\/)|\/)/
+
+// `u` with an ssh alias for GitHub spelled github.com, so repoInText reads it.
+async function githubUrl($: EngineInterface, u: string): Promise<string> {
+  if (!u || repoInText(u)) return u
+  const host = SSH_HOST.exec(u)?.[1]
+  return host && (await isGithubHost($, host)) ? u.replace(host, 'github.com') : u
+}
+
+// A push output with the ssh aliases of its "To" lines spelled github.com.
+async function unaliasOutput($: EngineInterface, result: unknown): Promise<unknown> {
+  const text = outputText(result)
+  if (!new RegExp(`${TO_START}To\\s`).test(text)) return result
+  const hosts = new Set<string>()
+  for (const m of text.matchAll(new RegExp(`${TO_START}To\\s+(?:ssh:\\/\\/)?(?:[^@\\s/]+@)?(\\w[\\w.-]*)(?::(?!\\/\\/)|\\/)`, 'g'))) {
+    if (!/github\.com/i.test(m[1]!) && hosts.size < 3) hosts.add(m[1]!)
+  }
+  const yes = new Set<string>()
+  for (const h of hosts) if (await isGithubHost($, h)) yes.add(h)
+  if (!yes.size) return result
+  const stdout = text.replace(new RegExp(`(${TO_START}To\\s+(?:ssh:\\/\\/)?(?:[^@\\s/]+@)?)(\\w[\\w.-]*)(?=:(?!\\/\\/)|\\/)`, 'g'), (all, pre: string, h: string) => (yes.has(h) ? `${pre}github.com` : all))
+  return { stdout, stderr: '' }
+}
+
+// The repository one push command reached when its output shows nothing (-q): the URL it
+// names, else the remote it names (not always origin), in the folder it runs in.
+async function repoOfPush($: EngineInterface, p: PushCmd): Promise<string | null> {
+  const r = p.remote
+  if (r && /^[a-z+]+:\/\/|^[\w.-]+@[\w.-]+:|github\.com/i.test(r)) return repoInText(await githubUrl($, r))
+  return repoOfDir($, p.dir, r ?? null, true)
 }
 
 // Push output from anything (a script, a wrapper, a quoted git.exe): a GitHub "To" line and
 // a ref it updated. The command text need not say git push.
-const PUSHED_REF_RE = /(?:^|\n)\s*[ +*!=-]?\s*(?:\[new (?:branch|tag|reference)\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+\S+/
+const PUSHED_REF_RE = /(?:^|\n)[ \t]*(?:[+*!=t-][ \t]*)?(?:\[(?:new (?:branch|tag|reference)|tag update)\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s+->\s+\S+|(?:^|\n)[ +*t]\t[^\t\n]*\t(?:\[(?:new (?:branch|tag|reference)|tag update)\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})/
 const looksPushed = (result: unknown) => repoOfPushOutput(result) !== null && PUSHED_REF_RE.test(outputText(result))
+// Output of a push that reached nothing (the exit code may be hidden by a pipe, `; echo` or
+// `|| true`): rejected refs, "Everything up-to-date", an error from git or the remote, or the
+// usage text of `git push --help`. Per line (the m flag), so a long output stays linear.
+const PUSH_FAILED = /error: failed to push|!\s*\[(?:remote )?rejected\]|\[(?:remote failure|remote rejected|rejected|deleted|up to date)\]|^=\t|Everything up-to-date|^[ \t]*(?:fatal|error): |remote: (?:Permission|error|fatal)|Permission denied|Authentication failed|^usage: git push/m
+// Output of a workflow start or re-run that GitHub refused while the exit code stayed 0 (curl
+// without -f, `|| true`, a pipe): GitHub's error body, a 4xx or 5xx status line (curl -i,
+// Invoke-WebRequest -SkipHttpErrorCheck), gh's own error text, or just the code (-w "%{http_code}").
+// A started dispatch answers 204 with no body. Per line (the m flag), so a long output stays linear.
+const DISPATCH_FAILED = /"status"\s*:\s*"[45]\d\d"|^HTTP\/[\d.]+ [45]\d\d|^StatusCode[ \t]*:[ \t]*[45]\d\d|could not create workflow dispatch event|could not find any workflows named|failed to rerun|\(HTTP [45]\d\d\)|HTTP [45]\d\d:|^[ \t]*[45]\d\d[ \t]*\r?$/m
+
+// How many lines of an output say GitHub refused a dispatch.
+const refusals = (text: string) => text.split('\n').filter(line => DISPATCH_FAILED.test(line)).length
 
 // --- Pushes git itself recorded ----------------------------------------------------
 // After a push to a named remote git appends "update by push" to
@@ -908,18 +2268,37 @@ const looksPushed = (result: unknown) => repoOfPushOutput(result) !== null && PU
 // shell command, at the end of a turn and every REFS_MS, with file reads only.
 
 type RefLog = { size: number; mtimeMs: number }
-type GitDir = { path: string; since: number; logs: Map<string, RefLog> }
-// By common dir, lower case: C:/x and c:/x are one repository.
+// pinned: the chat's own folder, never dropped to make room for another repository.
+type GitDir = { path: string; since: number; logs: Map<string, RefLog>; pinned?: boolean }
+// By common dir, lower case: C:/x and c:/x are one repository. Oldest look first.
 const gitDirs = new Map<string, GitDir>()
 // A folder and the common dir of the repository holding it ('' when none).
 const dirRepo = new Map<string, string>()
+// Folders that took their repository from a parent folder: a repository may be made inside
+// one later, so it is looked at again each time (a stat per level).
+const dirVia = new Set<string>()
 const MAX_GIT_DIRS = 40
+// The most of one reflog file read at a time: its end, where the new lines are.
+const READ_MAX = 1 << 20
 const REFS_MS = 15_000
+// A folder with no repository is not remembered for good: git init may come later in the chat.
+const dirNone = new Map<string, number>()
+const NONE_MS = REFS_MS - 1000
+// Folders the chat looked at that were no repository then, looked at again on the refs timer.
+const bareDirs = new Map<string, { path: string; since: number }>()
+const MAX_BARE_DIRS = 20
 let refsTimer: { cancel: () => void } | null = null
 let checkingRefs = false
 
-const slashed = (p: string) => p.replace(/\\/g, '/').replace(/(?<=.)\/+$/, '')
-const isAbs = (p: string) => /^(?:[A-Za-z]:|\/)/.test(p)
+// \\?\C:\x and \\?\UNC\srv\share are the long-path spellings of C:\x and \\srv\share.
+const slashed = (p: string) =>
+  p
+    .replace(/\\/g, '/')
+    .replace(/^\/\/\?\/UNC\//i, '//')
+    .replace(/^\/\/[?.]\/(?=[A-Za-z]:)/, '')
+    .replace(/(?<=.)\/+$/, '')
+// A leading backslash is absolute too: \\srv\share (UNC) and \\?\C:\x.
+const isAbs = (p: string) => /^(?:[A-Za-z]:|[\\/])/.test(p)
 function normPath(p: string) {
   const out: string[] = []
   for (const part of slashed(p).split('/')) {
@@ -929,25 +2308,42 @@ function normPath(p: string) {
   return out.join('/')
 }
 
+// Forgets "no repository" for a folder and its parents (a repository may be made there now).
+function forgetNone(dir: string) {
+  for (let d = normPath(dir); d; ) {
+    dirNone.delete(d.toLowerCase())
+    const up = d.replace(/\/[^/]*$/, '')
+    if (!up || up === d) break
+    d = up
+  }
+}
+
 // The common dir of the repository that holds `dir`: its .git folder, or for a worktree the
 // folder its .git file points at (gitdir: <repo>/.git/worktrees/x, then that one's commondir).
 async function commonDirOf($: EngineInterface, dir: string): Promise<string> {
   const walked: string[] = []
   let found = ''
+  // The folder that holds the .git itself: its answer stays, the ones below it expire.
+  let own = ''
+  const now = await $.clock.now().catch(() => 0)
   for (let d = normPath(dir); d; ) {
     const hit = dirRepo.get(d.toLowerCase())
-    if (hit !== undefined) {
+    if (hit !== undefined && !dirVia.has(d.toLowerCase())) {
       found = hit
       break
     }
+    const miss = dirNone.get(d.toLowerCase())
+    if (miss !== undefined && now - miss < NONE_MS) break
     walked.push(d.toLowerCase())
     const dotgit = `${d}/.git`
     const st = await $.fs.stat(dotgit).catch(() => null)
     if (st?.kind === 'dir') {
       found = dotgit
+      own = d.toLowerCase()
       break
     }
     if (st?.kind === 'file') {
+      own = d.toLowerCase()
       const m = /^gitdir:\s*(.+?)\s*$/m.exec(String(await $.fs.read(dotgit).catch(() => '')))
       if (m) {
         const gd = isAbs(m[1]!) ? normPath(m[1]!) : normPath(`${d}/${m[1]}`)
@@ -960,7 +2356,19 @@ async function commonDirOf($: EngineInterface, dir: string): Promise<string> {
     if (!up || up === d) break
     d = up
   }
-  for (const w of walked) dirRepo.set(w, found)
+  if (dirNone.size > 500) dirNone.clear()
+  if (dirRepo.size > 2000) {
+    dirRepo.clear()
+    dirVia.clear()
+  }
+  for (const w of walked) {
+    if (!found) dirNone.set(w, now)
+    else {
+      dirRepo.set(w, found)
+      if (w === own) dirVia.delete(w)
+      else dirVia.add(w)
+    }
+  }
   return found
 }
 
@@ -977,9 +2385,45 @@ async function refLogs($: EngineInterface, common: string): Promise<Map<string, 
   return out
 }
 
+// How a path of a command text starts: a drive, /c/, ~, $HOME, $env:USERPROFILE, %USERPROFILE%, ../
+const PATH_HEAD = String.raw`(?:[A-Za-z]:[\\/]|\/(?:cygdrive\/)?[A-Za-z]\/|~[\\/]|\$\{?HOME\}?[\\/]|\$env:(?:USERPROFILE|HOME)[\\/]|%USERPROFILE%[\\/]|\.\.[\\/])`
+
+// The folders of the paths a command text names (C:\x\y, C:/x/y, /c/x/y, ~/x, ../x), the first
+// few. A quoted path may hold spaces ("C:\my work\app\push.py").
+function pathsIn(cmd: string): string[] {
+  const out: string[] = []
+  const found = (raw: string) => {
+    let p = raw.replace(/[\\/]+/g, '/')
+    const h = /^(?:~|\$\{?HOME\}?|\$env:(?:USERPROFILE|HOME)|%USERPROFILE%)(?=\/)/i.exec(p)
+    if (h) {
+      if (!home) return true
+      p = home + p.slice(h[0].length)
+    }
+    // A file name goes: its folder is what holds the repository.
+    p = p.replace(/[.,:]+$/, '').replace(/\/[^/]*\.[^/.]+$/, '')
+    return !(p.includes('/') && !out.includes(p) && out.push(p) >= 8)
+  }
+  // A quoted text that starts with a path is one path, spaces and all; the rest is read word by word.
+  const head = new RegExp(`^${PATH_HEAD}`, 'i')
+  let rest = cmd
+  for (const m of cmd.matchAll(/"([^"\n]{3,300})"|'([^'\n]{3,300})'/g)) {
+    const q = m[1] ?? m[2]!
+    if (!head.test(q)) continue
+    rest = rest.replace(m[0], ' ')
+    if (!found(q)) return out
+  }
+  for (const m of rest.matchAll(new RegExp(`(?<![\\w.:/\\\\-])${PATH_HEAD}[^\\s"'\`|&;<>()$*?]+`, 'gi'))) {
+    if (!found(m[0])) break
+  }
+  return out
+}
+
 // Starts looking at the repository holding `dir`. What its reflogs hold now is old news,
 // except lines from `since` on (the call that showed this folder may itself have pushed).
-async function addRepoDir($: EngineInterface, dir: string | null | undefined, since?: number) {
+// A folder the chat names makes room for itself when MAX_GIT_DIRS repositories are watched
+// (the one looked at longest ago goes); 'seed' (the folders found at the start) never does,
+// and 'pin' (the chat's own folder) is never the one to go.
+async function addRepoDir($: EngineInterface, dir: string | null | undefined, since?: number, how?: 'seed' | 'pin', mentioned = false, fresh = false) {
   if (!dir) return
   let path = winPath(dir.trim())
   if (!path) return
@@ -988,11 +2432,39 @@ async function addRepoDir($: EngineInterface, dir: string | null | undefined, si
     if (!root) return
     path = `${root}/${path}`
   }
+  // A folder the command itself names may have become a repository a moment ago.
+  if (fresh) forgetNone(path)
   const common = await commonDirOf($, path).catch(() => '')
   const key = common.toLowerCase()
-  if (!common || gitDirs.has(key) || gitDirs.size >= MAX_GIT_DIRS) return
   const now = await $.clock.now()
-  const entry: GitDir = { path: common, since: since ?? now, logs: new Map() }
+  if (!common) {
+    // A path only named in a command text may be no folder at all: not worth a look on the timer.
+    if (mentioned) return
+    // No repository here yet: look again on the timer (a git init may follow).
+    const bare = path.toLowerCase()
+    const prev = bareDirs.get(bare)
+    // Named again it becomes the newest; when the list is full the one named longest ago goes.
+    bareDirs.delete(bare)
+    if (!prev && bareDirs.size >= MAX_BARE_DIRS) bareDirs.delete(bareDirs.keys().next().value!)
+    bareDirs.set(bare, { path, since: prev?.since ?? since ?? now })
+    syncRefsTimer($)
+    return
+  }
+  bareDirs.delete(path.toLowerCase())
+  const old = gitDirs.get(key)
+  if (old) {
+    // Named again: it is now the one looked at last.
+    gitDirs.delete(key)
+    gitDirs.set(key, old)
+    if (how === 'pin') old.pinned = true
+    return
+  }
+  if (gitDirs.size >= MAX_GIT_DIRS) {
+    const gone = how === 'seed' ? undefined : [...gitDirs].find(([, g]) => !g.pinned)?.[0]
+    if (gone === undefined) return
+    gitDirs.delete(gone)
+  }
+  const entry: GitDir = { path: common, since: since ?? now, logs: new Map(), pinned: how === 'pin' }
   gitDirs.set(key, entry)
   for (const [p, s] of await refLogs($, common)) {
     // Touched since `since`: read again from the start; its lines are filtered by time.
@@ -1002,7 +2474,7 @@ async function addRepoDir($: EngineInterface, dir: string | null | undefined, si
 }
 
 function syncRefsTimer($: EngineInterface) {
-  if (gitDirs.size) {
+  if (gitDirs.size || bareDirs.size) {
     refsTimer ??= $.clock.every(REFS_MS, () => {
       void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
     })
@@ -1012,12 +2484,53 @@ function syncRefsTimer($: EngineInterface) {
   }
 }
 
-// The GitHub repository a remote of this repository points at (pushurl first).
-async function remoteRepo($: EngineInterface, common: string, remote: string): Promise<string | null> {
-  const text = String(await $.fs.read(`${common}/config`).catch(() => ''))
+// [url "<base>"] insteadOf = <prefix>: a short alias (gh:o/r) that git reads as <base>o/r.
+function urlAliases(text: string): { base: string; prefix: string; push: boolean }[] {
+  const out: { base: string; prefix: string; push: boolean }[] = []
+  let base: string | null = null
+  for (const line of text.split(/\r?\n/)) {
+    const sec = /^\s*\[\s*([\w.-]+)(?:\s+"([^"]*)")?\s*\]/.exec(line)
+    if (sec) {
+      base = sec[1]!.toLowerCase() === 'url' ? (sec[2] ?? null) : null
+      continue
+    }
+    const kv = base === null ? null : /^\s*(insteadof|pushinsteadof)\s*=\s*(.+?)\s*$/i.exec(line)
+    if (kv) out.push({ base: base!, prefix: unquote(kv[2]!), push: kv[1]!.toLowerCase() === 'pushinsteadof' })
+  }
+  return out
+}
+
+// A git config file with the files it includes ([include] and [includeIf] path = ...) after
+// it. An includeIf condition is not evaluated: an alias of a file that does not apply only
+// matters when a remote's url starts with it.
+async function configText($: EngineInterface, file: string, depth = 0): Promise<string> {
+  const text = String(await $.fs.read(file).catch(() => ''))
+  if (depth >= 4 || !/\[\s*include/i.test(text)) return text
+  const folder = file.replace(/\/[^/]*$/, '')
+  let out = text
+  let inc = false
+  for (const line of text.split(/\r?\n/)) {
+    const sec = /^\s*\[\s*([\w.-]+)/.exec(line)
+    if (sec) {
+      inc = /^include(?:if)?$/i.test(sec[1]!)
+      continue
+    }
+    const kv = inc ? /^\s*path\s*=\s*(.+?)\s*$/i.exec(line) : null
+    if (!kv || out.length > 1 << 20) continue
+    const p = winPath(kv[1]!)
+    // [x]: the included file starts outside any section of this one.
+    out += `\n[x]\n${await configText($, isAbs(p) ? slashed(p) : `${folder}/${p}`, depth + 1)}`
+  }
+  return out
+}
+
+// The GitHub repositories a remote of this repository pushes to: every pushurl (git pushes to
+// all of them), else every url.
+async function remoteRepos($: EngineInterface, common: string, remote: string): Promise<string[]> {
+  const text = await configText($, `${common}/config`)
   let inside = false
-  let url: string | null = null
-  let pushUrl: string | null = null
+  const urls: string[] = []
+  const pushUrls: string[] = []
   for (const line of text.split(/\r?\n/)) {
     const sec = /^\s*\[\s*([\w.-]+)(?:\s+"([^"]*)")?\s*\]/.exec(line)
     if (sec) {
@@ -1026,49 +2539,95 @@ async function remoteRepo($: EngineInterface, common: string, remote: string): P
     }
     if (!inside) continue
     const kv = /^\s*(url|pushurl)\s*=\s*(.+?)\s*$/i.exec(line)
-    if (kv && kv[1]!.toLowerCase() === 'pushurl') pushUrl ??= kv[2]!
-    else if (kv) url ??= kv[2]!
+    if (kv) (kv[1]!.toLowerCase() === 'pushurl' ? pushUrls : urls).push(kv[2]!)
   }
-  const u = pushUrl ?? url
-  return u ? repoInText(unquote(u)) : null
+  const list = pushUrls.length ? pushUrls : urls
+  if (!list.length) return []
+  // The longest matching alias of the repository's config and of the user's own (pushInsteadOf first).
+  let global = ''
+  if (home) for (const f of [`${home}/.gitconfig`, `${home}/.config/git/config`]) global += `\n[x]\n${await configText($, f)}`
+  for (const f of ['C:/ProgramData/Git/config', 'C:/Program Files/Git/etc/gitconfig']) global += `\n[x]\n${await configText($, f)}`
+  const all = [...urlAliases(text), ...urlAliases(global)]
+  const out: string[] = []
+  for (const raw of list) {
+    const u = unquote(raw)
+    const aliases = all.filter(a => a.prefix && u.startsWith(a.prefix))
+    const best = (push: boolean) => aliases.filter(a => a.push === push).sort((a, b) => b.prefix.length - a.prefix.length)[0]
+    const a = best(true) ?? best(false)
+    const repo = u ? repoInText(await githubUrl($, a ? a.base + u.slice(a.prefix.length) : u)) : null
+    if (repo && !out.includes(repo)) out.push(repo)
+  }
+  return out
+}
+
+// The remote and branch a reflog file under logs/refs/remotes/ belongs to. A remote name may
+// hold a slash (team/origin), so the first split that names a remote of this repository wins.
+async function remoteOfRef($: EngineInterface, common: string, rel: string): Promise<{ repos: string[]; branch: string } | null> {
+  for (let cut = rel.indexOf('/'); cut > 0; cut = rel.indexOf('/', cut + 1)) {
+    const repos = await remoteRepos($, common, rel.slice(0, cut))
+    if (repos.length) return { repos, branch: rel.slice(cut + 1) }
+  }
+  return null
 }
 
 // Reflog line: "<old> <new> Name <mail> 1764400000 +0400\tupdate by push".
 const REFLOG_RE = /^[0-9a-f]{40,64} ([0-9a-f]{40,64}) .*? (\d{9,}) [+-]\d{4}\t(.*)$/
 
 async function checkRefs($: EngineInterface) {
-  if (checkingRefs || !gitDirs.size) return
+  if (checkingRefs || (!gitDirs.size && !bareDirs.size)) return
   checkingRefs = true
   try {
-    for (const g of gitDirs.values()) {
+    // A repository made since the chat first looked at the folder: its pushes count from then.
+    for (const b of [...bareDirs.values()]) await addRepoDir($, b.path, b.since)
+    // A copy: a folder the chat names meanwhile may move or drop an entry.
+    for (const g of [...gitDirs.values()]) {
       const now = await refLogs($, g.path)
+      // A reflog file that is gone (git push --delete) may come back with the same size.
+      for (const p of g.logs.keys()) if (!now.has(p)) g.logs.delete(p)
       // The newest push per GitHub repository in this look.
-      const pushed = new Map<string, { branch: string; at: number }>()
+      const pushed = new Map<string, { branch: string; at: number; first: number; wide: boolean }>()
       for (const [p, s] of now) {
         const old = g.logs.get(p)
         if (old && old.size === s.size && old.mtimeMs === s.mtimeMs) continue
+        // A file that shrank or kept its size with a new time was rewritten (reflog expire plus
+        // a push): read it all, the time filter decides.
+        let offset = old && old.size < s.size ? old.size : 0
+        if (s.size <= offset) {
+          g.logs.set(p, s)
+          continue
+        }
+        // A long file: its end holds the new lines (the first line cut by the offset is dropped).
+        const tail = s.size - offset > READ_MAX
+        if (tail) offset = s.size - READ_MAX
+        // Seen only after a good read: a file git holds open for a moment is read next time.
+        const got = await $.fs.read(p, { offset, length: s.size - offset }).then(String, () => null)
+        if (got === null) continue
         g.logs.set(p, s)
-        // A file that shrank was rewritten (reflog expire): read it all, the time filter decides.
-        const offset = old && old.size <= s.size ? old.size : 0
-        if (s.size <= offset) continue
-        const added = String(await $.fs.read(p, { offset, length: Math.min(s.size - offset, 1 << 20) }).catch(() => ''))
+        const added = tail ? got.slice(got.indexOf('\n') + 1) : got
         const rel = p.slice(`${g.path}/logs/refs/remotes/`.length)
-        const cut = rel.indexOf('/')
-        if (cut < 0) continue
-        const remote = rel.slice(0, cut)
-        const branch = rel.slice(cut + 1)
+        let target: { repos: string[]; branch: string } | null | undefined
         for (const line of added.split('\n')) {
           const m = REFLOG_RE.exec(line.replace(/\r$/, ''))
           if (!m || !/^update by push/.test(m[3]!) || /^0+$/.test(m[1]!)) continue
           const at = Number(m[2]) * 1000
           if (at < g.since - 2000) continue
-          const repo = await remoteRepo($, g.path, remote)
-          if (!repo) continue
-          const was = pushed.get(repo)
-          if (!was || at >= was.at) pushed.set(repo, { branch, at })
+          target ??= await remoteOfRef($, g.path, rel)
+          if (!target) continue
+          const { repos, branch } = target
+          for (const repo of repos) {
+            const was = pushed.get(repo)
+            // Another branch of the same repository in this look (a script that pushes two): the runs of both count.
+            const wide = !!was && (was.wide || was.branch !== branch)
+            if (was) {
+              was.wide = wide
+              was.first = Math.min(was.first, at)
+            }
+            if (!was || at >= was.at) pushed.set(repo, { branch, at, first: was ? was.first : at, wide })
+          }
         }
       }
-      for (const [repo, { branch, at }] of pushed) await watch($, repo, 'git ref', branch, at)
+      // A wide watch counts from the first push of the look: the run of the earlier branch came before the later push.
+      for (const [repo, p] of pushed) await watch($, repo, 'git ref', p.branch, p.wide ? p.first : p.at, false, { wide: p.wide })
     }
   } finally {
     checkingRefs = false
@@ -1079,11 +2638,11 @@ async function checkRefs($: EngineInterface) {
 async function seedRepos($: EngineInterface) {
   const root = await $.session.root().catch(() => '')
   const cwd = await $.session.cwd().catch(() => '')
-  for (const d of [root, cwd]) if (d) await addRepoDir($, d)
+  for (const d of [root, cwd]) if (d) await addRepoDir($, d, undefined, 'pin')
   if (!root) return
   const kids = await $.fs.list(root).catch(() => [])
   for (const k of kids.slice(0, 200)) {
-    if (k.kind === 'dir' && !k.name.startsWith('.')) await addRepoDir($, `${root}/${k.name}`)
+    if (k.kind === 'dir' && !k.name.startsWith('.')) await addRepoDir($, `${root}/${k.name}`, undefined, 'seed')
   }
 }
 
@@ -1097,16 +2656,62 @@ function clockTime(msLeft: number) {
   return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
 }
 
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
+
+// Whole characters as a person sees them: an emoji family or a flag is one piece, so a cut
+// never leaves a dangling joiner or half a flag. Falls back to code points without Intl.Segmenter.
+const graphemes = (s: string): string[] => {
+  const Seg = (Intl as { Segmenter?: new (l?: string, o?: { granularity: 'grapheme' }) => { segment: (x: string) => Iterable<{ segment: string }> } }).Segmenter
+  return Seg ? Array.from(new Seg(undefined, { granularity: 'grapheme' }).segment(s), x => x.segment) : Array.from(s)
+}
+
 const cut = (s: string, n: number) => {
-  const chars = Array.from(s)
+  if (s.length <= n) return s
+  const chars = graphemes(s)
   return chars.length > n ? `${chars.slice(0, Math.max(1, n - 1)).join('')}…` : s
+}
+
+// Rows (job lines and steps) one run card draws, and all cards together: the pane's tree has
+// a node limit, and a matrix of hundreds of jobs would blow it and draw nothing.
+const MAX_RUN_ROWS = 100
+const MAX_ALL_ROWS = 400
+const MIN_RUN_ROWS = 6
+
+// A step worth keeping when rows are cut: running, or ended badly.
+const stepIsKey = (s: GhStep) => s.status === 'in_progress' || (s.status === 'completed' && !['success', 'skipped', 'neutral'].includes(String(s.conclusion)))
+
+// At most `cap` rows: running and failed steps first, then the rest in order. `hidden` counts
+// the steps left out.
+function capRows(jobs: GhJob[], cap: number): { jobs: GhJob[]; hidden: number } {
+  const total = jobs.reduce((n, j) => n + 1 + j.steps.length, 0)
+  if (total <= cap) return { jobs, hidden: 0 }
+  const keep = new Set<GhStep>()
+  const heads = new Set<GhJob>()
+  let used = 0
+  for (const key of [true, false]) {
+    for (const j of jobs) {
+      for (const s of j.steps) {
+        if (stepIsKey(s) !== key) continue
+        const cost = heads.has(j) ? 1 : 2
+        if (used + cost > cap) continue
+        heads.add(j)
+        keep.add(s)
+        used += cost
+      }
+    }
+  }
+  // A job with no steps of its own is one line.
+  for (const j of jobs) if (!j.steps.length && used < cap) (heads.add(j), used++)
+  const all = jobs.reduce((n, j) => n + j.steps.length, 0)
+  return { jobs: jobs.filter(j => heads.has(j)).map(j => ({ ...j, steps: j.steps.filter(s => keep.has(s)) })), hidden: all - keep.size }
 }
 
 function markOf(status: string, conclusion: string | null) {
   if (isLive(status)) return status === 'in_progress' ? '●' : '○'
   if (conclusion === 'success') return '✓'
-  if (conclusion === 'skipped') return '–'
+  if (conclusion === 'skipped' || conclusion === 'neutral' || conclusion === 'stale') return '–'
   if (conclusion === 'cancelled') return '■'
+  if (conclusion === 'action_required') return '!'
   return '✗'
 }
 
@@ -1115,13 +2720,7 @@ function markOf(status: string, conclusion: string | null) {
 function tintOf(status: string, conclusion: string | null, hue: string) {
   if (isLive(status)) return hue
   if (conclusion === 'skipped' || conclusion === 'cancelled' || conclusion === 'success') return undefined
-  return BAD
-}
-
-function colorOf(status: string, conclusion: string | null) {
-  if (isLive(status)) return status === 'in_progress' ? LIVE : undefined
-  if (conclusion === 'success') return GOOD
-  if (conclusion === 'skipped' || conclusion === 'cancelled') return undefined
+  if (NEUTRAL_WORDS[String(conclusion)]) return undefined
   return BAD
 }
 
@@ -1130,11 +2729,30 @@ function stepCount(r: GhRun) {
   return { done: steps.filter(s => !isLive(s.status)).length, total: steps.length }
 }
 
+// A GitHub MCP write that can start workflow runs. The server may be named anything with
+// "github" in it, in any case (mcp__github__, mcp__plugin_github_github__, mcp__claude_ai_GitHub__). update_pull_request starts runs
+// only when it reopens a PR or marks it ready.
+function githubWrite(tool: string, args: Record<string, unknown>): boolean {
+  const m = /^mcp__[\w-]*github[\w-]*__(push_files|create_or_update_file|delete_file|create_branch|merge_pull_request|create_pull_request|update_pull_request_branch|update_pull_request|run_workflow|rerun_workflow_run|rerun_failed_jobs|actions_run_trigger)$/i.exec(tool)
+  if (!m) return false
+  // actions_run_trigger also cancels runs and deletes logs: only its run and re-run methods count.
+  if (m[1] === 'actions_run_trigger') return /^(?:re)?run_/.test(String(args.method ?? ''))
+  return m[1] !== 'update_pull_request' || args.state === 'open' || args.draft === false
+}
+
+// Commit messages after which GitHub starts no push or pull request run.
+const SKIP_CI_RE = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:\s*true\s*$/im
+
+// The folder each shell tool was left in by its last call: a shell keeps its folder between calls,
+// so the next command starts there ('' is the chat's root).
+const shellDirs = new Map<string, string>()
+
 // --- Hooks -------------------------------------------------------------------------
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    home = homeOf($.plugin.root)
+    home = await homeFolder($)
+    shellDirs.clear()
     await $.command
       .register({
         name: 'github',
@@ -1164,6 +2782,12 @@ export const register: Register = on => {
       await log($, `session.start: ${String(err)}`)
     }
     await publish($).catch(() => undefined)
+    // /clear and a resume give no event: look for a new chat now and then (it also keeps this chat's store entry fresh).
+    sessionTimer ??= $.clock.every(SESSION_MS, () => {
+      void checkSession($)
+        .then(() => touchChat($))
+        .catch(err => log($, `session: ${String(err)}`))
+    })
     // In the background: the chat must not wait for a folder scan.
     void seedRepos($).catch(err => log($, `seed: ${String(err)}`))
     return next(e)
@@ -1171,13 +2795,14 @@ export const register: Register = on => {
 
   // A push from a background task or a subagent lands between tool calls.
   on('turn.complete', async ($, e, next) => {
+    void checkSession($).catch(err => log($, `session: ${String(err)}`))
     void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
     return next(e)
   })
 
   on('command.run', { command: 'github' }, async ($, e) => {
     const arg = String((e as { args?: string }).args ?? '').trim()
-    const repo = arg ? await resolveRepo($, arg) : null
+    const { repo, trouble } = arg ? await resolveRepo($, arg) : { repo: null, trouble: undefined }
     if (repo) {
       await setProblem($, null)
       // Only show the repository: nothing was started, so no "waiting for a run".
@@ -1187,6 +2812,7 @@ export const register: Register = on => {
       await publish($)
     } else void refreshRepos($).catch(err => log($, `refresh: ${String(err)}`))
     await $.ui.open({ id: PANE, title: TITLE })
+    if (arg && !repo && trouble) return { text: `Could not look up "${arg}": ${trouble}. The name may be fine; try again later.` }
     if (arg && !repo) return { text: `No repository "${arg}" found on GitHub. Use owner/name, e.g. octocat/hello-world.` }
     return { text: repo ? `Showing ${repo}.` : 'GitHub pane opened.' }
   })
@@ -1197,7 +2823,15 @@ export const register: Register = on => {
 
     if (tool === `mcp__${NAME}__watch`) {
       const raw = String(args.repo ?? '').trim()
-      const repo = raw ? await resolveRepo($, raw) : null
+      if (!raw) return { result: 'Give the repository as owner/name.' } as never
+      const { repo, trouble } = await resolveRepo($, raw, true)
+      if (!repo && trouble) {
+        // GitHub did not answer, so the name is no proof of a mistake: an owner/name is still
+        // watched (a token problem would not pass by itself, so not then).
+        const later = REPO_RE.test(raw) && /^GitHub (rate limit|could not)/.test(trouble)
+        if (later) await watch($, raw, 'tool').catch(err => log($, `watch: ${String(err)}`))
+        return { result: `Could not look up "${raw}": ${trouble}. The name may be fine${later ? `; ${raw} is watched and shows once GitHub answers` : '; try again later, or give it as owner/name'}.` } as never
+      }
       if (!repo) return { result: `GitHub has no repository "${raw}" this token can read. Give it as owner/name.` } as never
       await watch($, repo, 'tool').catch(err => log($, `watch: ${String(err)}`))
       return { result: `Watching ${repo}: its runs show in the GitHub pane.` } as never
@@ -1214,43 +2848,105 @@ export const register: Register = on => {
       }
       if (tool === 'Bash' || tool === 'PowerShell') {
         const cmd = String(args.command ?? '')
-        const at = pushAt(cmd)
+        const read = readShell(cmd, tool === 'PowerShell', 0, shellDirs.get(tool) ?? '')
+        // A call that failed may have stopped before its cd, and a folder the command computes is
+        // unknown: the next call is read from the chat's root then.
+        if (ran.isError !== true) {
+          if (read.end === NO_DIR) shellDirs.delete(tool)
+          else shellDirs.set(tool, read.end)
+        }
+        const typed = read.pushes.length > 0
+        // A dry run or --help sends nothing to GitHub.
+        const real = read.pushes.filter(p => !p.stop)
+        const failed = ran.isError === true
         // A push the command text does not show (python deploy.py, a quoted git.exe, an
-        // alias): its output still names the repository and the ref.
-        const push = at >= 0 || (ran.isError !== true && looksPushed(ran.result))
-        const out = push ? outputText(ran.result) : ''
-        const branch = push ? branchOfPushOutput(ran.result) : null
-        // A push that updated nothing on GitHub: a dry run, every ref rejected (the exit code
-        // hidden by a pipe), "Everything up-to-date", or a remote that is not GitHub.
-        const idle =
-          push &&
-          (/\s(?:-n|--dry-run)\b/.test(masked(cmd)) ||
-            (!branch && /error: failed to push|!\s*\[(?:remote )?rejected\]|Everything up-to-date/.test(out)) ||
-            (/(?:^|\n)To\s+\S+/.test(out) && !repoOfPushOutput(ran.result)))
-        // A rejected push or a failed dispatch started nothing on GitHub.
-        if ((push || isDispatch(cmd)) && ran.isError !== true && !idle) {
-          const repo =
-            (push ? repoOfPushOutput(ran.result) : repoInText(cmd)) ??
-            (await repoOfDir($, dirOf(cmd, at))) ??
-            repoInText(cmd)
-          if (repo) await watch($, repo, push ? (at >= 0 ? 'git push' : 'push output') : 'dispatch', branch)
-          else await log($, `no repo for a ${push ? 'push' : 'dispatch'} (${cmd.length} chars)`)
+        // alias): its output still names the repository and the ref. A later command of the
+        // chain may fail (`git push && npm test`): a push the output shows still happened.
+        // An ssh Host alias for GitHub in a "To" line reads as github.com.
+        const result = await unaliasOutput($, ran.result).catch(() => ran.result)
+        // A command that only reads files (cat README.md, grep over test source) pushed nothing.
+        const shows = looksPushed(result) && (typed || (!dryRunText(cmd, tool === 'PowerShell') && !readsOnly(cmd, tool === 'PowerShell')))
+        const push = failed ? shows : typed || shows
+        const out = push ? outputText(result) : ''
+        // One entry per repository the output names, as the last block of each says.
+        const todo = new Map<string, string | null>()
+        // The repositories where one push updated several refs: the runs of any ref count.
+        const wide = new Set<string>()
+        let resolve = false
+        if (push && !(typed && !real.length)) {
+          const blocks = pushedRemotes(out)
+          for (const b of blocks) {
+            // A block with no updated ref: every ref rejected (the exit code hidden by a pipe).
+            const branch = branchOfPushOutput(b.text)
+            // A tag next to an up-to-date branch (`push -v`): the "[up to date]" line is no failure.
+            const more = pushedMoreThanOne(b.text)
+            if (branch !== null || more || !PUSH_FAILED.test(b.text)) {
+              // Two pushes of one repository to different branches (`git push a && git push b`): both count.
+              if (todo.has(b.repo) && todo.get(b.repo) !== branch) wide.add(b.repo)
+              todo.set(b.repo, branch)
+            }
+            if (more) wide.add(b.repo)
+          }
+          // Nothing to read in the output (-q, a script that keeps it, a background task): the
+          // command's own folder and remote. Not for a failed push, "Everything up-to-date" or
+          // a remote that is not GitHub.
+          resolve = !failed && (blocks.length ? real.length > blocks.length : !/(?:^|\n)To\s+\S+/.test(out) && (branchOfPushOutput(out) !== null || !PUSH_FAILED.test(out)))
+          if (resolve) {
+            let missed = 0
+            for (const p of real) {
+              const repo = await repoOfPush($, p)
+              if (!repo) missed += 1
+              else if (![...todo.keys()].some(k => k.toLowerCase() === repo.toLowerCase())) todo.set(repo, null)
+            }
+            if (missed && !todo.size) await log($, `no repo for a push (${cmd.length} chars)`)
+          }
+        }
+        // A commit made in the same command that says "[skip ci]": GitHub starts no run for it.
+        const quick = typed && SKIP_CI_RE.test(cmd)
+        for (const [repo, branch] of todo) await watch($, repo, typed ? 'git push' : 'push output', branch, calledAt || undefined, false, { wide: wide.has(repo), quick })
+        // A failed dispatch started nothing on GitHub: the exit code, or an error GitHub's
+        // answer shows when the code stayed 0 (curl without -f, `|| true`). With several
+        // dispatches in one command, only when every one of them seems refused.
+        if (!failed && read.dispatches.length && refusals(outputText(result)) < read.dispatches.length) {
+          for (const d of read.dispatches) {
+            const repo = repoInText(d.text, false) ?? d.repo ?? (await repoOfDir($, d.dir))
+            if (!repo) await log($, `no repo for a dispatch (${cmd.length} chars)`)
+            else {
+              const key = [...todo.keys()].find(k => k.toLowerCase() === repo.toLowerCase())
+              // A push to a branch listens to that branch only: a dispatch of any ref widens it.
+              if (key === undefined || todo.get(key) !== null) {
+                todo.set(key ?? repo, null)
+                await watch($, repo, 'dispatch', undefined, calledAt || undefined)
+              }
+            }
+          }
         }
         // A push with no output to read (-q, a script that keeps it, a background task):
         // git's own record of it. A folder seen first in this command counts from its start.
-        await addRepoDir($, dirOf(cmd, -1), calledAt || undefined)
+        for (const d of read.dirs) await addRepoDir($, d, calledAt || undefined, undefined, false, true)
+        // A script named by its full path (python C:/clone/tools/push.py) pushes from its clone.
+        // A path only named is not worth a look on the timer when no repository is there.
+        for (const d of pathsIn(cmd)) await addRepoDir($, d, calledAt || undefined, undefined, true, true)
         await checkRefs($)
-      } else if (/^mcp__github__(push_files|create_or_update_file|delete_file|create_branch|merge_pull_request|create_pull_request|update_pull_request_branch)$/.test(tool) && ran.isError !== true) {
+      } else if (githubWrite(tool, args) && ran.isError !== true) {
         const owner = String(args.owner ?? '')
         const name = String(args.repo ?? '')
-        const what = tool.replace('mcp__github__', '')
+        const what = tool.slice(tool.lastIndexOf('__') + 2)
         // push_files, create_or_update_file and delete_file name the branch they wrote to;
         // a new PR's runs and commits are on its head ("fork:feature" names a fork's branch).
         const raw = what === 'create_pull_request' ? args.head : args.branch
         let branch: string | null = String(raw ?? '').trim().replace(/^refs\/heads\//, '').replace(/^[^:]+:/, '') || null
         // A merge lands on the base branch: '' drops the branch this chat pushed to before.
         if (what === 'merge_pull_request') branch = ''
-        if (owner && name) await watch($, `${owner}/${name}`, what, branch)
+        // GitHub starts no run for a commit whose message says so.
+        const skipCi = /^(?:push_files|create_or_update_file|delete_file)$/.test(what) && SKIP_CI_RE.test(String(args.message ?? ''))
+          || what === 'merge_pull_request' && SKIP_CI_RE.test(`${String(args.commit_title ?? '')}
+${String(args.commit_message ?? '')}`)
+        // The merge commit is on the PR's base branch, which may not be the default one.
+        const num = Number(args.pullNumber ?? args.pull_number)
+        const base =
+          what === 'merge_pull_request' && owner && name && num > 0 ? String((await gh($, `/repos/${owner}/${name}/pulls/${num}`, true))?.base?.ref ?? '') : ''
+        if (owner && name) await watch($, `${owner}/${name}`, what, branch, undefined, skipCi, base ? { show: base } : {})
       }
     } catch (err) {
       await log($, `tool.call: ${String(err)}`)
@@ -1260,19 +2956,32 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link, Progress } = $.ui.resolve(e)
-    const { value: rawRuns = [] } = await $.state.get(RUNS)
+    // Right after /clear or a resume the state is still the old chat's: draw none of it. A render
+    // never writes, so the switch itself is left to the timer, which is asked to hurry.
+    const nowId = await $.session.id().catch(() => '')
+    const other = Boolean(nowId && sessionKey && `s:${nowId}` !== sessionKey)
+    if (other && !switching) {
+      try {
+        $.clock.after(0, () => {
+          void checkSession($).catch(err => log($, `session: ${String(err)}`))
+        })
+      } catch {
+        // The timer looks again in a moment.
+      }
+    }
+    const { value: rawRuns = [] } = other ? { value: [] as GhRun[] } : await $.state.get(RUNS)
     const list = normRuns(rawRuns)
     const { value: tick = { now: 0 } } = await $.state.get(CLOCK)
     // The 1 s ticker runs only while a run is live: "3 min ago" must not freeze after.
     const clk = { now: Math.max(tick.now, Date.now()) }
-    const { value: watching = [] } = await $.state.get(WATCHING)
+    const { value: watching = [] } = other ? { value: [] as string[] } : await $.state.get(WATCHING)
     const { value: open = [] } = await $.state.get(OPEN)
     const { value: problem = null } = await $.state.get(PROBLEM)
-    const { value: rawInfos = [] } = await $.state.get(REPOS)
+    const { value: rawInfos = [] } = other ? { value: [] as GhRepoInfo[] } : await $.state.get(REPOS)
     const infos = normInfos(rawInfos)
     const { value: openCommits = [] } = await $.state.get(OPEN_COMMITS)
     const { value: sections = {} } = await $.state.get(SECTIONS)
-    const { value: knownList = [] } = await $.state.get(KNOWN)
+    const { value: knownList = [] } = other ? { value: [] as string[] } : await $.state.get(KNOWN)
     const { value: since = 0 } = await $.state.get(SINCE)
     const width = Math.max(30, e.props.bodyColumns)
     // A block's border and padding take 4 columns, a card inside it 4 more.
@@ -1316,9 +3025,13 @@ export const register: Register = on => {
       )
     }
 
+    // Rows left for the steps of all cards in this drawing.
+    let rowsLeft = MAX_ALL_ROWS
     const runCard = (r: GhRun, hue: string) => {
       const isRunLive = isLive(r.status)
       const isOpen = isRunLive || open.includes(r.id)
+      const shown = isOpen ? capRows(r.jobs, Math.max(MIN_RUN_ROWS, Math.min(MAX_RUN_ROWS, rowsLeft))) : { jobs: [] as GhJob[], hidden: 0 }
+      rowsLeft -= shown.jobs.reduce((n, j) => n + 1 + j.steps.length, 0)
       const time = clockTime((isRunLive ? Math.max(clk.now, r.startedAt) : r.endedAt) - r.startedAt)
       const { done: d, total } = stepCount(r)
       const color = tintOf(r.status, r.conclusion, hue)
@@ -1332,7 +3045,9 @@ export const register: Register = on => {
           ? `Done · ${plural(total, 'step', 'steps')}`
           : r.conclusion === 'cancelled'
             ? 'Cancelled'
-            : `Failed${failed ? ` · ${failed.name}` : ''}`
+            : NEUTRAL_WORDS[String(r.conclusion)]
+              ? cap(NEUTRAL_WORDS[String(r.conclusion)]!)
+              : `Failed${failed ? ` · ${failed.name}` : ''}`
       return (
         <Box key={`run-${r.id}`} flexDirection="column" width={bw} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
           <Box flexDirection="row" justifyContent="space-between" width={cw}>
@@ -1358,7 +3073,7 @@ export const register: Register = on => {
             <Progress key={`p-${r.id}`} label={`${r.name}: ${d} of ${total} steps`} value={d} max={total} valueText={`${d}/${total}`} color={isRunLive || r.conclusion === 'success' ? hue : color} />
           ) : null}
           {isOpen
-            ? r.jobs.map(j => (
+            ? shown.jobs.map(j => (
                 <Box key={`job-${j.id}`} flexDirection="column" width={cw} marginTop={1}>
                   {r.jobs.length > 1 || !j.steps.length ? (
                     <Text dimColor wrap="truncate-end">
@@ -1369,6 +3084,7 @@ export const register: Register = on => {
                 </Box>
               ))
             : null}
+          {shown.hidden ? <Text dimColor wrap="truncate-end">{cut(`${plural(shown.hidden, 'step', 'steps')} more on GitHub`, cw)}</Text> : null}
           <Box flexDirection="row" gap={2}>
             {!isRunLive ? (
               <Button
@@ -1395,7 +3111,8 @@ export const register: Register = on => {
       const sizeW = (plus ? plus.length + 1 : 0) + minus.length
       const nameW = Math.max(6, cw - 2 - sizeW - 1)
       // Keep the file's own name: cut the path from the left.
-      const name = f.name.length > nameW ? `…${f.name.slice(-(nameW - 1))}` : f.name
+      const parts = f.name.length > nameW ? graphemes(f.name) : []
+      const name = parts.length > nameW ? `…${parts.slice(-(nameW - 1)).join('')}` : f.name
       return (
         <Box key={`f-${sha}-${i}`} flexDirection="row" justifyContent="space-between" width={cw}>
           <Box flexDirection="row" width={cw - sizeW - 1}>
@@ -1533,7 +3250,6 @@ export const register: Register = on => {
               key={`forget-${repo}`}
               label="Hide"
               onPress={async () => {
-                runs = runs.filter(x => x.repo !== repo)
                 await forget($, repo)
               }}
             />
@@ -1555,7 +3271,13 @@ export const register: Register = on => {
                 <Text dimColor>{info ? `Commits · ${info.branch}` : 'Loading commits…'}</Text>
                 {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch.split('/').map(encodeURIComponent).join('/')}`} label="All commits" /> : null}
               </Box>
-              {info && info.commits.length === 0 ? <Text dimColor wrap="wrap">{`No commits on ${info.branch} made in this chat yet (older ones are hidden).`}</Text> : null}
+              {info?.commitsDenied ? (
+                <Text dimColor wrap="wrap">
+                  No access: the GitHub token needs the Contents (read) permission.
+                </Text>
+              ) : info && info.commits.length === 0 ? (
+                <Text dimColor wrap="wrap">{`No commits on ${info.branch} made in this chat yet (older ones are hidden).`}</Text>
+              ) : null}
               {commits.map(c => commitCard(repo, c, hue))}
               {info && info.commits.length > SHOW_COMMITS ? (
                 <Button
@@ -1631,7 +3353,7 @@ export const register: Register = on => {
     if (r) {
       const { done: d, total } = stepCount(r)
       const time = clockTime((isLive(r.status) ? Math.max(clk.now, r.startedAt) : r.endedAt) - r.startedAt)
-      const what = isLive(r.status) ? (total ? `${d}/${total} steps` : 'queued') : r.conclusion === 'success' ? 'done' : r.conclusion === 'cancelled' ? 'cancelled' : 'failed'
+      const what = isLive(r.status) ? (total ? `${d}/${total} steps` : 'queued') : r.conclusion === 'success' ? 'done' : r.conclusion === 'cancelled' ? 'cancelled' : (NEUTRAL_WORDS[String(r.conclusion)] ?? 'failed')
       text = `${markOf(r.status, r.conclusion)} ${short(r.repo)} · ${r.name} · ${what} · ${time}`
       if (shown.length > 1) text += ` · ${shown.length - 1} more`
       // The block's colour, from the same set of repositories the pane draws.

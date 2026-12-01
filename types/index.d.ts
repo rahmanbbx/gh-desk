@@ -89,6 +89,8 @@ export type GhRepoInfo = {
   pulls: GhPull[]
   /** True when GitHub refused the PR list (the token lacks Pull requests: read). */
   pullsDenied: boolean
+  /** True when GitHub refused the commit list (the token lacks Contents: read). */
+  commitsDenied?: boolean
   fetchedAt: number
 }
 
