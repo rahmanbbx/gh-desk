@@ -783,6 +783,9 @@ test('R3-T4-03 a folder named by a Write call and made a repository after 15 oth
   const { seen, clock } = await r3boot(on, $, git)
   await $.tool.call({ tool: 'Write', file_path: 'C:/work/new/README.md' } as never)
   for (let k = 0; k < 15; k++) await $.tool.call({ tool: 'Write', file_path: `C:/scratch/t${k}/notes.md` } as never)
+  // The push comes from a background task of this chat.
+  seen.pushOut = { stdout: '', stderr: '', backgroundTaskId: 'b1' }
+  await $.tool.call({ tool: 'Bash', command: 'python make.py', run_in_background: true } as never)
   await clock.advance(100)
   git['C:/work/new/.git/config'] = r3remote('newapp')
   seen.mtime = clock.now()
@@ -950,7 +953,7 @@ test('R4-T4-01 a quiet script that pushes two branches shows the runs of both', 
   const { seen, clock } = await boot4(on, $, git, NOW + 100)
   const at = clock.now()
   git['C:/repo/.git/logs/refs/remotes/origin/aaa'] = lineAt2(at)
-  git['C:/repo/.git/logs/refs/remotes/origin/bbb'] = lineAt2(at + 1000)
+  git['C:/repo/.git/logs/refs/remotes/origin/bbb'] = lineAt2(at)
   seen.runs = [f4run(11, 'aaa', at + 500), f4run(12, 'bbb', at + 1500)]
   await $.tool.call({ tool: 'Bash', command: 'bash push.sh' })
   await clock.advance(16_000)

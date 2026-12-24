@@ -363,6 +363,8 @@ test('a push from a worktree is found in the main repository reflog', async ($, 
   await $.session.start({ cwd: 'C:/elsewhere', surface: 'desktop', isInteractive: true })
   await clock.advance(50)
   await $.tool.call({ tool: 'Read', file_path: 'C:/wt/lib/a.dart' } as never)
+  seen.pushOut = { stdout: '', stderr: '', backgroundTaskId: 'b1' } as never
+  await $.tool.call({ tool: 'Bash', command: 'python deploy.py', run_in_background: true } as never)
   await clock.advance(50)
   git['C:/repo/.git/logs/refs/remotes/origin/main'] += reflogLine(clock.now(), 'update by push')
   // The timer looks too: a push from a background task.

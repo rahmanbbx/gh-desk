@@ -179,6 +179,8 @@ async function switchSession($: EngineInterface): Promise<boolean> {
   sessionSince = validSince(raw?.since, await $.clock.now())
   known = storedKnownOf(raw)
   runs = []
+  // What the old chat ran is not the new one's; a task still running goes on.
+  spans = spans.filter(s => s.end === Infinity)
   watches.clear()
   pushedBranch.clear()
   moreBranches.clear()
@@ -2679,6 +2681,39 @@ const MAX_BARE_DIRS = 20
 let refsTimer: { cancel: () => void } | null = null
 let checkingRefs = false
 
+// Several chats may share a folder, and git does not record which one pushed. A push found in
+// git's log is this chat's only when a command or a background task of this chat ran then.
+// end: Infinity while it runs. task: the id of a background task.
+type Span = { start: number; end: number; task?: string }
+let spans: Span[] = []
+const MAX_SPANS = 500
+// A background command that never ends (a dev server) must not claim the pushes of other chats all day.
+const TASK_MAX_MS = 60 * 60_000
+// A command that leaves a process behind (nohup, &, Start-Process): nothing tells when that one ends.
+const DETACHED_MS = 10 * 60_000
+const detaches = (cmd: string, ps: boolean) =>
+  ps ? /(?:^|[\s;{(|])(?:Start-Process|saps|start|Start-Job)\s(?![^\n;|]*\s-Wait\b)/i.test(cmd) : /\b(?:nohup|setsid|disown)\b|(?:^|[\s)])&(?=\s|$)/.test(cmd)
+
+function openSpan(start: number): Span {
+  const s: Span = { start, end: Infinity }
+  // Full: the oldest finished one goes, a running one stays.
+  if (spans.length >= MAX_SPANS) {
+    const i = spans.findIndex(x => x.end !== Infinity)
+    spans.splice(i < 0 ? 0 : i, 1)
+  }
+  spans.push(s)
+  return s
+}
+
+// git writes whole seconds, so a push may look up to a second older than its command.
+const ranHere = (at: number) => spans.some(s => at >= s.start - 1000 && at <= (s.task ? Math.min(s.end, s.start + TASK_MAX_MS) : s.end))
+
+// The id of the background task a shell call left running (asked for, timed out or sent there by the person).
+function taskIdOf(result: unknown): string | undefined {
+  const r = result as { backgroundTaskId?: unknown } | null | undefined
+  return r && typeof r === 'object' && typeof r.backgroundTaskId === 'string' && r.backgroundTaskId ? r.backgroundTaskId : undefined
+}
+
 // \\?\C:\x and \\?\UNC\srv\share are the long-path spellings of C:\x and \\srv\share.
 const slashed = (p: string) =>
   p
@@ -2995,11 +3030,16 @@ async function checkRefs($: EngineInterface) {
         const added = tail ? got.slice(got.indexOf('\n') + 1) : got
         const rel = p.slice(`${g.path}/logs/refs/remotes/`.length)
         let target: { repos: string[]; branch: string } | null | undefined
-        for (const line of added.split('\n')) {
+        const lines = added.split('\n')
+        // `git remote rename` moves the log with its old pushes to a new path: only what follows is new.
+        const moved = lines.reduce((n, line, i) => (/\tremote: renamed /.test(line) ? i : n), -1)
+        for (const line of lines.slice(moved + 1)) {
           const m = REFLOG_RE.exec(line.replace(/\r$/, ''))
           if (!m || !/^update by push/.test(m[3]!) || /^0+$/.test(m[1]!)) continue
           const at = Number(m[2]) * 1000
-          if (at < g.since - 2000) continue
+          // Pushed from another chat or a terminal: not this chat's push. A branch the chat follows
+          // still shows the new commit, found on GitHub.
+          if (at < g.since - 2000 || !ranHere(at)) continue
           target ??= await remoteOfRef($, g.path, rel)
           if (!target) continue
           const { repos, branch } = target
@@ -3216,6 +3256,24 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A background task of this chat ended: pushes after this moment are not its own.
+  on('session.append', async ($, e, next) => {
+    try {
+      if (e.door === 'queue' || e.door === 'delivery') {
+        const text = (e.message.content as readonly { text?: unknown }[]).map(b => (typeof b.text === 'string' ? b.text : '')).join('\n')
+        const id = /<status>/.test(text) ? /<task-id>([^<]+)<\/task-id>/.exec(text)?.[1] : undefined
+        const span = id ? spans.find(s => s.task === id && s.end === Infinity) : undefined
+        if (span) {
+          span.end = await $.clock.now()
+          void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
+        }
+      }
+    } catch (err) {
+      await log($, `task end: ${String(err)}`)
+    }
+    return next(e)
+  })
+
   on('command.run', { command: 'github' }, async ($, e) => {
     const arg = String((e as { args?: string }).args ?? '').trim()
     const { repo, trouble } = arg ? await resolveRepo($, arg) : { repo: null, trouble: undefined }
@@ -3254,7 +3312,20 @@ export const register: Register = on => {
     }
 
     const calledAt = await $.clock.now().catch(() => 0)
-    const ran = await next(e)
+    const shell = tool === 'Bash' || tool === 'PowerShell'
+    // An MCP server may push too (a git server's push, a remote shell).
+    const span = shell || tool.startsWith('mcp__') ? openSpan(calledAt) : null
+    let ran: Awaited<ReturnType<typeof next>> | undefined
+    try {
+      ran = await next(e)
+    } finally {
+      if (span) {
+        const task = shell && ran ? taskIdOf(ran.result) : undefined
+        const done = await $.clock.now().catch(() => calledAt)
+        if (task) span.task = task
+        else span.end = shell && detaches(String(args.command ?? ''), tool === 'PowerShell') ? done + DETACHED_MS : done
+      }
+    }
     try {
       if (ran.deny !== undefined) return ran
       // Folders the chat works in: their repositories' reflogs show pushes made by any means.
