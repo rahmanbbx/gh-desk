@@ -1,0 +1,73 @@
+# GitHub Desk for Claude Code
+
+A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" pane opens beside the chat, much like the pane that shows running agents. It shows what is happening on GitHub right now.
+
+- Each repository gets its own block in its own colour.
+- Actions: workflow runs with their jobs and steps (✓ ● ○ ✗), times and a progress bar. When a run ends, a toast says whether it passed or which step failed.
+- Commits: the commits made or pushed during this chat on the branches you pushed to (the last three) and on the default branch, with the files they changed (A, M, D, R) and line counts.
+- Pull requests: the ones opened or updated during this chat. A draft, a merged and a closed one say so.
+- A row above the prompt shows the run in progress.
+
+The pane covers the current chat only, so older runs and commits stay out of it.
+
+## What you need
+
+- Claude Code (tested with 2.1.353), in the terminal or the desktop app.
+- git.
+- A GitHub token that the mod can read, also for public repositories. Being signed in with `gh auth login` is not enough by itself; see [GitHub token](#github-token).
+- Access to `api.github.com`.
+
+The GitHub CLI (`gh`) is optional.
+
+## Install
+
+### Let Claude do it
+
+Paste this into a Claude Code chat. Claude checks what is missing, asks you a few questions and helps with the token:
+
+```
+Install the gh-desk mod for me. Follow https://raw.githubusercontent.com/rahmanbbx/gh-desk/main/INSTALL.md and ask me what you need to know.
+```
+
+### By hand
+
+From a terminal:
+
+```
+claude plugin install gh-desk --marketplace rahmanbbx/gh-desk
+```
+
+Or at the prompt of a Claude Code session in a terminal:
+
+```
+/plugin install gh-desk --marketplace rahmanbbx/gh-desk
+```
+
+In the Claude desktop app (Code tab): click + next to the prompt box, then Plugins, Add marketplace, enter `rahmanbbx/gh-desk`, then Add plugin.
+
+Then run `/reload-plugins` or start a new session.
+
+## GitHub token
+
+The mod reads the GitHub REST API (`api.github.com`) and needs a token. It looks in this order:
+
+1. The `GITHUB_TOKEN` or `GH_TOKEN` environment variable.
+2. The `Authorization` header of the `github` MCP server in `~/.claude.json`, if that server is set up: this project's server first, then the one for every project. Tokens anywhere else in that file are never used.
+
+A fine-grained token with read access to Actions, Contents and Metadata is enough. The pull request list also needs Pull requests (read); without it the pane says so and checks again every 10 minutes. The token is kept in memory only and is never written anywhere.
+
+Do not put a read-only token in `GITHUB_TOKEN` or `GH_TOKEN` if you use the GitHub CLI: `gh` prefers those variables to its own sign-in, and its writes would fail. [INSTALL.md](INSTALL.md#3-the-token) shows two ways to set the token up.
+
+## Usage
+
+- The pane opens by itself after a push, whatever ran it: `git push` in Bash or PowerShell, a script or alias that pushes (its output names the repository), or a quiet push (`-q`, hidden output, a background task, a worktree), which git records in `.git/logs/refs/remotes`. The mod reads those files in the chat's folder, the repositories right under it and any folder Claude works in, after each command, at the end of a turn and every 15 seconds. A new commit on a branch the pane follows (pushed from another chat or a terminal) opens it within a minute, unless a bot made it or it is marked `[skip ci]`. A workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`) and a write through a GitHub MCP server (file writes, a new branch, a new or updated PR, a merge, a workflow run or re-run) open it too. So do `gh pr merge`, `gh pr create`, `gh pr reopen`, `gh pr ready`, `gh release create` and the same writes through `gh api`, curl or `Invoke-RestMethod`. For a merge the mod asks GitHub whether the PR really was merged. A merge of the chat's own PR on the website, by auto-merge or by a merge queue is noticed within a minute; a colleague's merge is only listed. A dry run, a rejected or failed push, a deleted branch and "Everything up-to-date" open nothing. A commit marked `[skip ci]` shows no "waiting for a run". A quiet push to a remote with a `pushurl` or `remote.pushDefault` is shown for the repository it went to.
+- `/github` opens the pane. `/github owner/repo` shows a repository. A bare name works too (`/github my-app`): the owner is taken from the token.
+- Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way (a dispatch from a script, the web).
+- A block shows only the sections where something happened in this chat: no pull requests, no PR button. Pull requests open by themselves and the commits then fold into a button. Actions is open while a run is live or awaited, and stays open when the latest run of a workflow failed. Without a pull request, the commits are open on the top block.
+- The PR, Actions and Commits buttons open and close those sections, and your choice stays for the chat. Hide removes the block.
+
+The mod's log is `~/.claude/mods-logs/gh-desk.log`.
+
+## License
+
+MIT
