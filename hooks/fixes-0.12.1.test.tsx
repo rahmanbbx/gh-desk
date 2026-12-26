@@ -336,7 +336,7 @@ test('0.12.1-6 a token in a text the mod logs is hidden', async ($, on) => {
   expect(w.logs.some(l => l.includes(MINE))).toBe(false)
 })
 
-// --- 7: commits of bots and [skip ci] do not open the pane ------------------------------------------
+// --- 7: a person's commit made elsewhere is followed, a bot's or [skip ci] is not; none opens the pane (0.12.5) ------------------------------------------
 
 const commit = (sha: string, o: { message?: string; name?: string; author?: string; type?: string } = {}) => ({
   sha,
@@ -345,7 +345,7 @@ const commit = (sha: string, o: { message?: string; name?: string; author?: stri
   html_url: 'https://github.com/octo/app/commit/x',
 })
 
-for (const [label, added, opens] of [
+for (const [label, added, follows] of [
   ['a commit of a person', [commit('b')], true],
   ['a commit of a git bot on a person\'s account', [commit('b', { name: 'job-search-bot' })], false],
   ['a commit of GitHub Actions', [commit('b', { name: 'github-actions[bot]', type: 'Bot' })], false],
@@ -354,7 +354,7 @@ for (const [label, added, opens] of [
   ['a bot\'s pull request merged by a person', [commit('b', { author: 'dependabot[bot]', name: 'GitHub' })], true],
   ['a person whose name ends in "bot"', [commit('b', { name: 'Anna Talbot' })], true],
 ] as const) {
-  test(`0.12.1-7 ${label} ${opens ? 'opens' : 'does not open'} the pane`, async ($, on) => {
+  test(`0.12.1-7 ${label} ${follows ? 'is followed' : 'is not followed'}, the pane stays closed`, async ($, on) => {
     let list: unknown[] = [commit('a')]
     const w = world({ gh: github({ commits: () => list }) })
     w.store.set('s:A', { since: NOW - 60_000, known: ['octo/app'], at: NOW })
@@ -365,6 +365,7 @@ for (const [label, added, opens] of [
     list = [...added, commit('a')]
     await clock.advance(61_000)
     await clock.advance(1000)
-    expect(w.opens > 0).toBe(opens)
+    expect(w.logs.some(l => l.includes('watch octo/app (new commit)'))).toBe(follows)
+    expect(w.opens).toBe(0)
   })
 }

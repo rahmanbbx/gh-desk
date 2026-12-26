@@ -10,6 +10,22 @@ A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" 
 
 The pane covers the current chat only, so older runs and commits stay out of it.
 
+## What it looks like
+
+This is the pane in the Claude desktop app after a push to a test repository.
+
+Actions, with the steps of one run open:
+
+<img src="images/actions.png" width="480" alt="GitHub pane, Actions section: two finished ping runs, one with its five steps and their times">
+
+Pull requests:
+
+<img src="images/pull-requests.png" width="480" alt="GitHub pane, PR section: pull request 3 with its branch, file count and passed checks">
+
+Commits:
+
+<img src="images/commits.png" width="480" alt="GitHub pane, Commits section: one commit with the changed file and line counts">
+
 ## What you need
 
 - Claude Code (tested with 2.1.353), in the terminal or the desktop app.
@@ -60,11 +76,11 @@ Do not put a read-only token in `GITHUB_TOKEN` or `GH_TOKEN` if you use the GitH
 
 ## Usage
 
-- The pane opens by itself after a push, whatever ran it: `git push` in Bash or PowerShell, a script or alias that pushes (its output names the repository), or a quiet push (`-q`, hidden output, a background task, a worktree), which git records in `.git/logs/refs/remotes`. The mod reads those files in the chat's folder, the repositories right under it and any folder Claude works in, after each command, at the end of a turn and every 15 seconds. Git does not record which chat pushed, so such a push counts only when a command or a background task of this chat was running at that moment; a push from another chat or a terminal in the same folder opens nothing by itself. Two chats that run commands in the same second may both show it. A background command counts for its first hour, a process left behind with `nohup`, `&` or `Start-Process` for ten minutes. A new commit on a branch the pane follows (pushed from another chat or a terminal) opens it within a minute, unless a bot made it or it is marked `[skip ci]`. A workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`) and a write through a GitHub MCP server (file writes, a new branch, a new or updated PR, a merge, a workflow run or re-run) open it too. So do `gh pr merge`, `gh pr create`, `gh pr reopen`, `gh pr ready`, `gh release create` and the same writes through `gh api`, curl or `Invoke-RestMethod`. For a merge the mod asks GitHub whether the PR really was merged. A merge of the chat's own PR on the website, by auto-merge or by a merge queue is noticed within a minute; a colleague's merge is only listed. A dry run, a rejected or failed push, a deleted branch and "Everything up-to-date" open nothing. A commit marked `[skip ci]` shows no "waiting for a run". A quiet push to a remote with a `pushurl` or `remote.pushDefault` is shown for the repository it went to.
+- The pane opens by itself after a push, whatever ran it: `git push` in Bash or PowerShell, a script or alias that pushes (its output names the repository), or a quiet push (`-q`, hidden output, a background task, a worktree), which git records in `.git/logs/refs/remotes`. The mod reads those files in the chat's folder, the repositories right under it and any folder Claude works in, after each command, at the end of a turn and every 15 seconds. Git does not record which chat pushed, so such a push counts only when a command or a background task of this chat was running at that moment; a push from another chat or a terminal in the same folder opens nothing by itself. If several chats were running commands at that moment, the one that most likely pushed opens the pane, up to 20 seconds later; if the mod cannot tell which, none does. A background command counts for its first hour, a process left behind with `nohup`, `&` or `Start-Process` for ten minutes. A new commit on a branch the pane follows (pushed from another chat or a terminal) is listed within a minute, with its run, but does not open the pane. A workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`) and a write through a GitHub MCP server (file writes, a new branch, a new or updated PR, a merge, a workflow run or re-run) open it too. So do `gh pr merge`, `gh pr create`, `gh pr reopen`, `gh pr ready`, `gh release create` and the same writes through `gh api`, curl or `Invoke-RestMethod`. For a merge the mod asks GitHub whether the PR really was merged. A merge of the chat's own PR on the website, by auto-merge or by a merge queue is noticed within a minute; a colleague's merge is only listed. A dry run, a rejected or failed push, a deleted branch and "Everything up-to-date" open nothing. A commit marked `[skip ci]` shows no "waiting for a run". A quiet push to a remote with a `pushurl` or `remote.pushDefault` is shown for the repository it went to.
 - `/github` opens the pane. `/github owner/repo` shows a repository. A bare name works too (`/github my-app`): the owner is taken from the token.
 - Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way (a dispatch from a script, the web).
 - A block shows only the sections where something happened in this chat: no pull requests, no PR button. Pull requests open by themselves and the commits then fold into a button. Actions is open while a run is live or awaited, and stays open when the latest run of a workflow failed. Without a pull request, the commits are open on the top block.
-- The PR, Actions and Commits buttons open and close those sections, and your choice stays for the chat. Hide removes the block.
+- The PR, Actions and Commits buttons open and close those sections, and your choice stays for the chat. The ✕ in the top right corner hides the block.
 
 The mod's log is `~/.claude/mods-logs/gh-desk.log`.
 

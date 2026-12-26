@@ -5,6 +5,8 @@ import type { GhCommit, GhFile, GhJob, GhPull, GhRepoInfo, GhRun, GhStep, Sectio
 const NAME = 'gh-desk'
 // How often the mod looks for a new chat (/clear, a resume).
 const SESSION_MS = 15_000
+// Room for the ✕ that hides a block, beside its status: a desktop draws a padded button.
+const CLOSE_W = 6
 let sessionTimer: { cancel: () => void } | null = null
 const PANE = 'github'
 const TITLE = 'GitHub'
@@ -68,7 +70,7 @@ const LIVE = 'blue'
 // found: a run of this watch has shown up, so the pane stops saying "waiting for a run".
 // branches: the branches pushed to; a run of another branch is not this watch's. None: any branch.
 // live: a run that is live counts whatever its age (the watch tool: a run started before the call).
-type Watch = { since: number; until: number; found?: boolean; branches?: Set<string>; live?: boolean }
+type Watch = { since: number; until: number; quiet?: boolean; found?: boolean; branches?: Set<string>; live?: boolean }
 
 let home = ''
 let token: string | null = null
@@ -228,6 +230,11 @@ async function pruneStore($: EngineInterface, now: number) {
     for (const key of await $.store.keys()) {
       // 0.4.4 kept one list for every chat: gone.
       if (key === 'known') await $.store.delete(key)
+      if (key.startsWith('p:')) {
+        const c = (await $.store.get(key)) as { at?: number } | undefined
+        if (typeof c?.at !== 'number' || now - c.at > CLAIM_TTL_MS) await $.store.delete(key)
+        continue
+      }
       if (!key.startsWith('s:') || key === sessionKey) continue
       const v = (await $.store.get(key)) as { at?: number } | undefined
       if (!v || typeof v.at !== 'number' || now - v.at > STORE_TTL_MS) await $.store.delete(key)
@@ -1027,8 +1034,8 @@ async function pollRepo($: EngineInterface, repo: string) {
     if (!old || isRerun) {
       await log($, `run ${repo} ${run.name} #${id}${isRerun ? ' (re-run)' : ''}`)
       if (w) w.found = true
-      // A new run showed up: show it, as Helper Desk shows a new subagent.
-      openPane($)
+      // A new run showed up: show it, unless it belongs to a commit made elsewhere.
+      if (!w?.quiet) openPane($)
     }
     if (wasLive && !isLive(run.status)) finished($, run, now)
     // A run of this repo is live: keep the watch open past its grace time.
@@ -1258,13 +1265,15 @@ async function watch($: EngineInterface, given: string, why: string, branch?: st
       branches,
       found: byTool && w?.found ? true : undefined,
       live: byTool || w?.live ? true : undefined,
+      quiet: why === 'new commit' && (!w || w.quiet) ? true : undefined,
     })
   }
   await log($, `watch ${repo} (${why}${skipCi ? ', skip ci' : ''})`)
   if (isNewRepo || pushedBranch.get(repo) !== shownBefore) await saveKnown($)
   await follow($, repo)
-  // Like Helper Desk: every push or workflow start brings the pane up, even after it was closed.
-  openPane($)
+  // Every push or workflow start of this chat brings the pane up, even after it was closed. A
+  // commit found on GitHub came from elsewhere (another chat, a terminal): listed, no pane.
+  if (why !== 'new commit') openPane($)
   await publish($)
   // A first look in a few seconds: GitHub needs a moment to create the run.
   $.clock.after(3000, () => {
@@ -2684,7 +2693,9 @@ let checkingRefs = false
 // Several chats may share a folder, and git does not record which one pushed. A push found in
 // git's log is this chat's only when a command or a background task of this chat ran then.
 // end: Infinity while it runs. task: the id of a background task.
-type Span = { start: number; end: number; task?: string }
+// text: the command and its folder, to weigh it against the commands of other chats.
+// sure: its output showed the push.
+type Span = { start: number; end: number; task?: string; text?: string; sure?: boolean }
 let spans: Span[] = []
 const MAX_SPANS = 500
 // A background command that never ends (a dev server) must not claim the pushes of other chats all day.
@@ -2694,8 +2705,8 @@ const DETACHED_MS = 10 * 60_000
 const detaches = (cmd: string, ps: boolean) =>
   ps ? /(?:^|[\s;{(|])(?:Start-Process|saps|start|Start-Job)\s(?![^\n;|]*\s-Wait\b)/i.test(cmd) : /\b(?:nohup|setsid|disown)\b|(?:^|[\s)])&(?=\s|$)/.test(cmd)
 
-function openSpan(start: number): Span {
-  const s: Span = { start, end: Infinity }
+function openSpan(start: number, text = ''): Span {
+  const s: Span = { start, end: Infinity, text: text.slice(0, 20_000).toLowerCase() }
   // Full: the oldest finished one goes, a running one stays.
   if (spans.length >= MAX_SPANS) {
     const i = spans.findIndex(x => x.end !== Infinity)
@@ -2706,7 +2717,118 @@ function openSpan(start: number): Span {
 }
 
 // git writes whole seconds, so a push may look up to a second older than its command.
-const ranHere = (at: number) => spans.some(s => at >= s.start - 1000 && at <= (s.task ? Math.min(s.end, s.start + TASK_MAX_MS) : s.end))
+const spansAt = (at: number) => spans.filter(s => at >= s.start - 1000 && at <= (s.task ? Math.min(s.end, s.start + TASK_MAX_MS) : s.end))
+
+// When commands of several chats ran at the moment of a push, each chat writes to the store how
+// much its own command looks like that push ("p:<sha>:<second>:<chat>"), and the best one shows it.
+// SURE needs no comparing: a push command in that repository, or output that showed the push.
+const SURE = 3
+type Push = { repo: string; branch: string; at: number; id: string; score: number }
+type Claim = { score: number; at: number }
+const PUSH_WORD_RE = /\bpush\b|\bsend-pack\b|\bpr\s+merge\b/
+// The other chats look at git's log every REFS_MS: their claims are there by then.
+const CLAIM_MS = REFS_MS + 5000
+const CLAIM_TTL_MS = 10 * 60_000
+let myClaims: Array<{ key: string; at: number; score: number }> = []
+
+function scoreOf(at: number, gitDir: string): number {
+  const dir = normPath(gitDir).toLowerCase().replace(/\/\.git$/, '')
+  const name = dir.split('/').pop() ?? ''
+  return spansAt(at).reduce((best, s) => {
+    if (s.sure) return SURE
+    const text = slashed(s.text ?? '')
+    return Math.max(best, (PUSH_WORD_RE.test(text) ? 2 : 0) + (name && text.includes(name) ? 1 : 0))
+  }, 0)
+}
+
+// Another chat that wrote to the store lately may be running now.
+async function otherChats($: EngineInterface, now: number): Promise<boolean> {
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith('s:') || key === sessionKey) continue
+    const v = (await $.store.get(key)) as { at?: number } | undefined
+    if (typeof v?.at === 'number' && now - v.at < TOUCH_MS * 2) return true
+  }
+  return false
+}
+
+async function claim($: EngineInterface, p: Push, now: number) {
+  const key = `p:${p.id}:${sessionKey.slice(2)}`
+  myClaims = [...myClaims.filter(c => c.key !== key && now - c.at < CLAIM_TTL_MS), { key, at: p.at, score: p.score }]
+  await $.store.set(key, { score: p.score, at: now } satisfies Claim)
+  $.clock.after(CLAIM_TTL_MS, () => {
+    void $.store.delete(key).catch(() => undefined)
+  })
+}
+
+// The output of a command showed its push, maybe after this chat claimed it with a guess.
+async function claimSure($: EngineInterface, span: Span) {
+  span.sure = true
+  for (const c of myClaims) {
+    if (c.score >= SURE || c.at < span.start - 1000 || c.at > span.end) continue
+    c.score = SURE
+    await $.store.set(c.key, { score: SURE, at: await $.clock.now() } satisfies Claim)
+  }
+}
+
+// Whether this chat's claim beats every other one. Equal ones: nobody can tell, so no.
+async function wins($: EngineInterface, p: Push): Promise<boolean> {
+  const own = `p:${p.id}:${sessionKey.slice(2)}`
+  const score = Math.max(p.score, myClaims.find(c => c.key === own)?.score ?? 0)
+  if (score >= SURE) return true
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(`p:${p.id}:`) || key === own) continue
+    const v = (await $.store.get(key)) as Claim | undefined
+    if (typeof v?.score === 'number' && v.score >= score) return false
+  }
+  return true
+}
+
+async function showPushes($: EngineInterface, found: Push[]) {
+  // The newest push per GitHub repository in this look.
+  const pushed = new Map<string, { branch: string; at: number; first: number; wide: boolean; all: Set<string> }>()
+  for (const { repo, branch, at } of found) {
+    const was = pushed.get(repo)
+    // Another branch of the same repository in this look (a script that pushes two): the runs of both count.
+    const wide = !!was && (was.wide || was.branch !== branch)
+    if (was) {
+      was.wide = wide
+      was.first = Math.min(was.first, at)
+    }
+    const all = (was?.all ?? new Set<string>()).add(branch)
+    if (!was || at >= was.at) pushed.set(repo, { branch, at, first: was ? was.first : at, wide, all })
+  }
+  // A wide watch counts from the first push of the look: the run of the earlier branch came before the later push.
+  for (const [repo, p] of pushed) await watch($, repo, 'git ref', p.branch, p.wide ? p.first : p.at, false, { wide: p.wide, also: [...p.all] })
+}
+
+// Pushes made while a command of this chat ran: shown at once when they are surely its own or
+// no other chat runs, else after the other chats had time to claim them.
+async function sortPushes($: EngineInterface, found: Push[]) {
+  if (!found.length) return
+  try {
+    const now = await $.clock.now()
+    if (sessionKey && (await otherChats($, now))) {
+      for (const p of found) await claim($, p, now)
+      const unsure = found.filter(p => p.score < SURE)
+      if (unsure.length) {
+        const chat = sessionKey
+        $.clock.after(CLAIM_MS, () => {
+          void (async () => {
+            if (sessionKey !== chat) return
+            const own: Push[] = []
+            for (const p of unsure) if (await wins($, p).catch(() => true)) own.push(p)
+            await showPushes($, own)
+          })().catch(err => log($, `claims: ${String(err)}`))
+        })
+      }
+      found = found.filter(p => p.score >= SURE)
+    }
+  } catch (err) {
+    // No store, no comparing: every push of that moment is shown, as for a single chat.
+    await log($, `claims: ${String(err)}`)
+  }
+  await showPushes($, found)
+}
 
 // The id of the background task a shell call left running (asked for, timed out or sent there by the person).
 function taskIdOf(result: unknown): string | undefined {
@@ -3008,8 +3130,7 @@ async function checkRefs($: EngineInterface) {
       const now = await refLogs($, g.path)
       // A reflog file that is gone (git push --delete) may come back with the same size.
       for (const p of g.logs.keys()) if (!now.has(p)) g.logs.delete(p)
-      // The newest push per GitHub repository in this look.
-      const pushed = new Map<string, { branch: string; at: number; first: number; wide: boolean; all: Set<string> }>()
+      const found: Push[] = []
       for (const [p, s] of now) {
         const old = g.logs.get(p)
         if (old && old.size === s.size && old.mtimeMs === s.mtimeMs) continue
@@ -3039,25 +3160,14 @@ async function checkRefs($: EngineInterface) {
           const at = Number(m[2]) * 1000
           // Pushed from another chat or a terminal: not this chat's push. A branch the chat follows
           // still shows the new commit, found on GitHub.
-          if (at < g.since - 2000 || !ranHere(at)) continue
+          if (at < g.since - 2000 || !spansAt(at).length) continue
           target ??= await remoteOfRef($, g.path, rel)
           if (!target) continue
           const { repos, branch } = target
-          for (const repo of repos) {
-            const was = pushed.get(repo)
-            // Another branch of the same repository in this look (a script that pushes two): the runs of both count.
-            const wide = !!was && (was.wide || was.branch !== branch)
-            if (was) {
-              was.wide = wide
-              was.first = Math.min(was.first, at)
-            }
-            const all = (was?.all ?? new Set<string>()).add(branch)
-            if (!was || at >= was.at) pushed.set(repo, { branch, at, first: was ? was.first : at, wide, all })
-          }
+          for (const repo of repos) found.push({ repo, branch, at, id: `${m[1]}:${m[2]}`, score: scoreOf(at, g.path) })
         }
       }
-      // A wide watch counts from the first push of the look: the run of the earlier branch came before the later push.
-      for (const [repo, p] of pushed) await watch($, repo, 'git ref', p.branch, p.wide ? p.first : p.at, false, { wide: p.wide, also: [...p.all] })
+      await sortPushes($, found)
     }
   } finally {
     checkingRefs = false
@@ -3314,7 +3424,11 @@ export const register: Register = on => {
     const calledAt = await $.clock.now().catch(() => 0)
     const shell = tool === 'Bash' || tool === 'PowerShell'
     // An MCP server may push too (a git server's push, a remote shell).
-    const span = shell || tool.startsWith('mcp__') ? openSpan(calledAt) : null
+    const span = shell
+      ? openSpan(calledAt, `${String(args.command ?? '')}\n${shellDirs.get(tool) || String(await $.session.cwd().catch(() => ''))}`)
+      : tool.startsWith('mcp__')
+        ? openSpan(calledAt, `${tool.replace(/_/g, ' ')} ${JSON.stringify(args) ?? ''}`)
+        : null
     let ran: Awaited<ReturnType<typeof next>> | undefined
     try {
       ran = await next(e)
@@ -3358,6 +3472,7 @@ export const register: Register = on => {
         // A command that only reads files (cat README.md, grep over test source) pushed nothing.
         const shows = looksPushed(result) && (typed || (!dryRunText(cmd, tool === 'PowerShell') && !readsOnly(cmd, tool === 'PowerShell')))
         const push = failed ? shows : typed || shows
+        if (shows && span) await claimSure($, span).catch(err => log($, `claims: ${String(err)}`))
         const out = push ? outputText(result) : ''
         // One entry per repository the output names, as the last block of each says.
         const todo = new Map<string, string | null>()
@@ -3785,27 +3900,33 @@ ${String(args.commit_message ?? '')}`)
       )
       return (
         <Box key={`blk-${repo}`} flexDirection="column" width={width} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
-          <Box flexDirection="row" justifyContent="space-between" width={bw}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" width={bw}>
             <Box flexDirection="row">
               <Text color={hue}>{'● '}</Text>
               <Text bold>{cut(short(repo), Math.max(6, Math.floor(bw / 2)))}</Text>
             </Box>
-            <Text color={statusColor} wrap="truncate-end">
-              {cut(status, Math.max(4, bw - short(repo).length - 4))}
-            </Text>
+            <Box flexDirection="row" gap={1} alignItems="center">
+              <Text color={statusColor} wrap="truncate-end">
+                {cut(status, Math.max(4, bw - short(repo).length - 4 - CLOSE_W))}
+              </Text>
+              <Button
+                key={`forget-${repo}`}
+                label="✕"
+                plain
+                dimColor
+                onPress={async () => {
+                  await forget($, repo)
+                }}
+              />
+            </Box>
           </Box>
-          <Box flexDirection="row" gap={1} marginTop={1}>
-            {hasPulls ? tab(`PR ${info?.pulls.length ?? 0}`, showPulls, 'pulls') : null}
-            {hasActions ? tab(`Actions ${repoRuns.length}`, showActions, 'actions') : null}
-            {hasCommits ? tab(`Commits ${info?.commits.length ?? 0}`, showCommits, 'commits') : null}
-            <Button
-              key={`forget-${repo}`}
-              label="Hide"
-              onPress={async () => {
-                await forget($, repo)
-              }}
-            />
-          </Box>
+          {hasPulls || hasActions || hasCommits ? (
+            <Box flexDirection="row" gap={1} marginTop={1}>
+              {hasPulls ? tab(`PR ${info?.pulls.length ?? 0}`, showPulls, 'pulls') : null}
+              {hasActions ? tab(`Actions ${repoRuns.length}`, showActions, 'actions') : null}
+              {hasCommits ? tab(`Commits ${info?.commits.length ?? 0}`, showCommits, 'commits') : null}
+            </Box>
+          ) : null}
           {!hasActions && !hasCommits && !hasPulls ? (
             <Box flexDirection="row" justifyContent="space-between" width={bw}>
               <Text dimColor wrap="truncate-end">{info ? 'Nothing in this chat yet.' : 'Loading…'}</Text>
