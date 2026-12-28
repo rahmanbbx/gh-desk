@@ -1,0 +1,26 @@
+{
+  "name": "gh-desk",
+  "version": "0.1.0",
+  "description": "GitHub Desk for Codex: after git push or a workflow run, a panel beside the chat shows the GitHub Actions runs (jobs, steps, status), the commits, the pull requests and the local git state of this chat",
+  "author": {
+    "name": "rahmanbbx",
+    "url": "https://github.com/rahmanbbx"
+  },
+  "homepage": "https://github.com/rahmanbbx/gh-desk",
+  "repository": "https://github.com/rahmanbbx/gh-desk",
+  "license": "MIT",
+  "keywords": ["github", "actions", "ci", "pull-requests", "git"],
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "GitHub Desk",
+    "shortDescription": "Live GitHub Actions, commits and PRs beside the chat",
+    "longDescription": "When Codex pushes or starts a workflow, a GitHub panel opens beside the chat and follows it: workflow runs with their jobs and steps, the commits and pull requests of this chat, and the state of the clone on your computer. In the terminal a status line shows the same in short.",
+    "developerName": "rahmanbbx",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read"],
+    "websiteURL": "https://github.com/rahmanbbx/gh-desk",
+    "brandColor": "#2563eb",
+    "defaultPrompt": ["Open the GitHub panel."]
+  }
+}

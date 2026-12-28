@@ -11,6 +11,25 @@ A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" 
 
 The pane covers the current chat only, so older runs and commits stay out of it.
 
+## OpenCode and Codex
+
+This page is about the mod for Claude Code. There are also versions for two other coding agents, each in its own folder with its own README.
+
+[GitHub Desk for OpenCode](opencode/README.md) works in the terminal version of OpenCode 2.x:
+
+```
+opencode plugin add 'github:rahmanbbx/gh-desk#main::path:opencode'
+```
+
+[GitHub Desk for Codex](codex/README.md) works in the Codex desktop app and the Codex CLI:
+
+```
+codex plugin marketplace add rahmanbbx/gh-desk
+codex plugin add gh-desk@gh-desk
+```
+
+Codex runs the plugin's hooks only after you trust them, and its README shows where.
+
 ## What it looks like
 
 This is the pane in the Claude desktop app after a push to a test repository.

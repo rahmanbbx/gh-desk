@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, light-dark(#ffffff, #1f1f23));
+  --soft: var(--color-background-secondary, light-dark(#f1f1f3, #2e2e34));
+  --text: var(--color-text-primary, light-dark(#1b1b1f, #f3f3f5));
+  --dim: var(--color-text-secondary, light-dark(#5d5d66, #a9a9b3));
+  --line: var(--color-border-primary, light-dark(#d9d9de, #42424a));
+  --bad: var(--color-text-danger, light-dark(#c42b1c, #ff8078));
+  --good: var(--color-text-success, light-dark(#18794e, #5fd39a));
+  --link: var(--color-text-info, light-dark(#1f5fd0, #7fb0ff));
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); font: 14px/1.45 var(--font-sans, system-ui, sans-serif); }
+h1 { font-size: 15px; margin: 0; }
+h2 { font-size: 14px; margin: 0; overflow-wrap: anywhere; }
+h3 { font-size: 14px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+p { margin: 0; }
+.top, .head, .line { display: flex; gap: 8px; align-items: baseline; }
+.top { justify-content: space-between; margin-bottom: 12px; }
+.grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dim { color: var(--dim); }
+.bad { color: var(--bad); }
+.good { color: var(--good); }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.block { border: 1px solid var(--hue); border-radius: 12px; padding: 12px; margin-bottom: 14px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--hue); align-self: center; flex: none; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+button { font: inherit; color: var(--text); background: var(--soft); border: 0; border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+button:hover { outline: 1px solid var(--line); }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+button.x { background: none; padding: 2px 8px; color: var(--dim); }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-top: 10px; }
+.card.live { border-color: var(--hue); }
+.track { height: 6px; border-radius: 3px; background: var(--soft); margin: 8px 0; overflow: hidden; }
+.track > i { display: block; height: 100%; background: var(--hue); }
+ul { list-style: none; margin: 6px 0 0; padding: 0; }
+li { display: flex; gap: 8px; padding: 1px 0; }
+li .m { width: 14px; flex: none; text-align: center; }
+.acts { display: flex; gap: 12px; align-items: center; margin-top: 8px; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.note { background: var(--soft); border-radius: 8px; padding: 8px 10px; margin: 10px 0 0; }
+.empty { padding: 32px 8px; text-align: center; color: var(--dim); }
+</style>
+</head>
+<body>
+<div class="top"><h1>GitHub</h1><span class="dim" id="count"></span></div>
+<main id="main"><p class="empty">Loading…</p></main>
+<script>
+'use strict'
+// The panel of GitHub Desk in the Codex app. It speaks the MCP Apps protocol with the app
+// (JSON-RPC over postMessage) and asks the plugin's own server for data. Every name on screen
+// comes from GitHub, so all of it is set as text, never as HTML.
+const HUES = ['#9333ea', '#0d9488', '#2563eb', '#ea580c', '#db2777', '#eab308']
+const FAILED = ['failure', 'timed_out', 'startup_failure']
+const NEUTRAL = { action_required: 'Waiting for approval', neutral: 'Neutral', stale: 'Stale', skipped: 'Skipped', cancelled: 'Cancelled' }
+let snap = null
+let session = ''
+let skew = 0
+let lost = false
+let canOpen = true
+const view = { sections: {}, open: {} }
+
+// --- Talking to the app ---
+let nextId = 1
+const waiting = new Map()
+const post = m => window.parent.postMessage({ jsonrpc: '2.0', ...m }, '*')
+function ask(method, params, limit = 30000) {
+  return new Promise((ok, no) => {
+    const id = nextId++
+    const t = setTimeout(() => { waiting.delete(id); no(new Error('timeout')) }, limit)
+    waiting.set(id, { ok, no, t })
+    post({ id, method, params })
+  })
+}
+window.addEventListener('message', e => {
+  if (e.source !== window.parent) return
+  const m = e.data
+  if (!m || m.jsonrpc !== '2.0') return
+  if (m.method) {
+    if (m.method === 'ui/notifications/tool-result') take(m.params)
+    else if (m.method === 'ui/notifications/host-context-changed') context(m.params)
+    if (m.id !== undefined) {
+      if (m.method === 'ui/resource-teardown') { stopped = true; post({ id: m.id, result: {} }) }
+      else if (m.method === 'ping') post({ id: m.id, result: {} })
+      else post({ id: m.id, error: { code: -32601, message: 'Method not found' } })
+    }
+    return
+  }
+  const w = waiting.get(m.id)
+  if (!w) return
+  waiting.delete(m.id)
+  clearTimeout(w.t)
+  if (m.error) w.no(new Error(String(m.error.message)))
+  else w.ok(m.result)
+})
+function context(c) {
+  if (!c) return
+  if (c.theme) document.documentElement.style.colorScheme = c.theme
+  for (const [k, v] of Object.entries(c.styles?.variables ?? {})) if (/^--[\w-]+$/.test(k) && typeof v === 'string') document.documentElement.style.setProperty(k, v)
+}
+function take(result) {
+  const id = result?._meta?.['gh-desk/session']
+  if (typeof id === 'string') session = id
+  const s = result?.structuredContent
+  if (!s || !Array.isArray(s.repos)) return
+  snap = s
+  session = s.session
+  skew = Date.now() - s.now
+  lost = false
+  draw()
+}
+
+let stopped = false
+async function load(args = {}) {
+  try {
+    take(await ask('tools/call', { name: 'panel_data', arguments: { ...(session ? { session } : {}), ...args } }))
+  } catch {
+    if (!lost) { lost = true; draw() }
+  }
+}
+async function loop() {
+  while (!stopped) {
+    if (!document.hidden) await load()
+    // Hidden or quiet: seldom.
+    await new Promise(r => setTimeout(r, document.hidden ? 5000 : snap?.live ? 2000 : 5000))
+  }
+}
+async function start() {
+  const res = await ask('ui/initialize', {
+    protocolVersion: '2026-01-26',
+    appInfo: { name: 'gh-desk', version: '__VERSION__' },
+    appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
+  })
+  canOpen = !res?.hostCapabilities || res.hostCapabilities.openLinks !== undefined
+  context(res?.hostContext)
+  post({ method: 'ui/notifications/initialized', params: {} })
+  new ResizeObserver(() => post({ method: 'ui/notifications/size-changed', params: { width: document.documentElement.scrollWidth, height: document.body.offsetHeight } })).observe(document.body)
+  void loop()
+  // Running times go on between two answers.
+  setInterval(() => { if (snap?.live && !document.hidden) draw() }, 1000)
+}
+
+// --- Drawing ---
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag)
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v
+    else if (k === 'on') n.addEventListener('click', v)
+    else if (k === 'style') for (const [a, b] of Object.entries(v)) n.style.setProperty(a, b)
+    else if (v !== undefined && v !== false) n.setAttribute(k, v === true ? '' : v)
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) n.append(kid)
+  return n
+}
+const clock = t => {
+  const s = Math.max(0, Math.round(t / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = String(s % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
+}
+const plural = (n, one) => `${n} ${n === 1 ? one : one === 'repository' ? 'repositories' : `${one}s`}`
+const isLive = r => r.status !== 'completed'
+const mark = (s, c) => s !== 'completed' ? (s === 'in_progress' ? '●' : '○') : c === 'success' ? '✓' : c === 'cancelled' ? '■' : c === 'action_required' ? '!' : NEUTRAL[c] ? '–' : '✗'
+const tone = (s, c) => s === 'completed' && c !== 'success' && !NEUTRAL[c] ? 'bad' : ''
+const said = (s, c) => s !== 'completed' ? (s === 'in_progress' ? 'running' : 'queued') : c === 'success' ? 'passed' : NEUTRAL[c]?.toLowerCase() ?? 'failed'
+const markEl = (s, c) => el('span', { class: `m ${tone(s, c)}`, role: 'img', 'aria-label': said(s, c) }, mark(s, c))
+const ago = (now, at) => {
+  const m = Math.floor((now - at) / 60000)
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${plural(Math.floor(m / 1440), 'day')} ago`
+}
+function link(text, url) {
+  if (!/^https:\/\/github\.com\//.test(url ?? '')) return el('span', {}, text)
+  const a = el('a', { href: url, target: '_blank', rel: 'noreferrer' }, text)
+  a.addEventListener('click', e => {
+    if (!canOpen) return
+    e.preventDefault()
+    ask('ui/open-link', { url }).catch(() => {})
+  })
+  return a
+}
+// A repository keeps its colour: picked from its name, the next free one when two would share it.
+function hues(names) {
+  const out = {}
+  const used = new Set()
+  for (const n of [...names].sort()) {
+    let h = 0
+    for (const ch of n) h = (h * 31 + ch.charCodeAt(0)) >>> 0
+    let i = h % HUES.length
+    for (let k = 0; k < HUES.length && used.has(i); k++) i = (i + 1) % HUES.length
+    used.add(i)
+    out[n] = HUES[i]
+  }
+  return out
+}
+const flip = (map, key, now) => () => { map[key] = !now; draw() }
+const SIGN = { added: 'A', removed: 'D', renamed: 'R', untracked: '?', conflict: 'U' }
+function fileRows(list, total, key, cap) {
+  const all = view.open[key]
+  const rows = (all ? list : list.slice(0, cap)).map(f =>
+    el('li', {}, el('span', { class: 'm dim' }, SIGN[f.status] ?? 'M'), el('span', { class: 'grow' }, f.name),
+      f.additions || f.deletions ? el('span', { class: 'num dim' }, `+${f.additions} −${f.deletions}`) : null))
+  const out = [el('ul', {}, rows)]
+  if (all && total > list.length) out.push(el('p', { class: 'dim' }, `${total - list.length} more on GitHub`))
+  if (total > cap && list.length > cap) out.push(el('div', { class: 'acts' }, el('button', { on: flip(view.open, key, all), 'aria-expanded': String(!!all), id: `b-${key}` }, all ? 'Show fewer' : `${total - cap} more files`)))
+  return out
+}
+
+function runCard(r, now, first) {
+  const steps = r.jobs.flatMap(j => j.steps)
+  const done = steps.filter(s => s.status === 'completed').length
+  const failed = !isLive(r) && FAILED.includes(r.conclusion)
+  const bad = steps.find(s => FAILED.includes(s.conclusion))
+  const cur = steps.find(s => s.status === 'in_progress')
+  const key = `run-${r.id}`
+  const open = view.open[key] ?? (isLive(r) || failed || first)
+  const words = isLive(r)
+    ? r.status === 'in_progress' ? (cur ? cur.name : 'Running') : r.status === 'waiting' ? 'Waiting for approval' : 'Queued'
+    : r.conclusion === 'success' ? 'Done' : NEUTRAL[r.conclusion] ?? (bad ? `Failed at "${bad.name}"` : 'Failed')
+  const card = el('section', { class: `card${isLive(r) ? ' live' : ''}` },
+    el('div', { class: 'line' }, el('h3', { class: 'grow' }, r.name), markEl(r.status, r.conclusion)),
+    el('div', { class: 'line dim' }, el('span', { class: 'grow' }, `${r.event} · ${r.branch} · ${r.sha}`), el('span', { class: 'num' }, clock((r.endedAt || now) - r.startedAt))),
+    el('p', { class: failed ? 'bad' : '' }, words, steps.length ? el('span', { class: 'dim num' }, `  ${done}/${steps.length} steps`) : null),
+    steps.length ? el('div', { class: 'track', role: 'progressbar', 'aria-label': 'Steps done', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length), 'aria-valuenow': String(done) }, el('i', { style: { width: `${(done / steps.length) * 100}%` } })) : null)
+  if (open) {
+    let left = 100
+    for (const j of r.jobs) {
+      if (left <= 0) break
+      if (r.jobs.length > 1) card.append(el('ul', {}, el('li', {}, markEl(j.status, j.conclusion), el('strong', { class: 'grow' }, j.name))))
+      card.append(el('ul', {}, j.steps.slice(0, left).map(s =>
+        el('li', {}, markEl(s.status, s.conclusion), el('span', { class: `grow ${tone(s.status, s.conclusion)}` }, s.name),
+          s.startedAt ? el('span', { class: 'num dim' }, clock((s.endedAt || now) - s.startedAt)) : null))))
+      left -= j.steps.length + 1
+    }
+    if (left < 0) card.append(el('p', { class: 'dim' }, 'More steps on GitHub'))
+  }
+  card.append(el('div', { class: 'acts' }, steps.length ? el('button', { on: flip(view.open, key, open), 'aria-expanded': String(open), id: `b-${key}` }, open ? 'Hide steps' : 'Steps') : null, link('Open on GitHub', r.url)))
+  return card
+}
+
+function pullCard(p) {
+  const state = { merged: 'Merged', closed: 'Closed', draft: 'Draft', open: 'Open' }[p.state]
+  const checks = { ok: 'checks passed', fail: 'checks failed', running: 'checks running', approval: 'checks wait for approval' }[p.checks]
+  return el('section', { class: 'card' },
+    el('h3', {}, link(`#${p.number} ${p.title}`, p.url)),
+    el('p', { class: 'dim' }, `${p.head} → ${p.base}`),
+    el('p', {}, state, p.files >= 0 ? ` · ${plural(p.files, 'file')}` : '', checks ? el('span', { class: p.checks === 'fail' ? 'bad' : '' }, ` · ${checks}`) : null),
+    p.checkList.length ? el('ul', {}, p.checkList.slice(0, 6).map(c => el('li', {}, markEl(c.status, c.conclusion), el('span', { class: 'grow' }, link(c.name, c.url))))) : null)
+}
+function commitCard(c, now) {
+  return el('section', { class: 'card' },
+    el('h3', {}, c.title),
+    el('p', { class: 'dim' }, link(c.sha, c.url), ` · ${c.branch} · ${c.author} · ${ago(now, c.at)}`),
+    c.files >= 0 ? el('p', { class: 'dim num' }, `${plural(c.files, 'file')} +${c.additions} −${c.deletions}`) : null,
+    c.fileList.length ? fileRows(c.fileList, c.files, `c-${c.sha}`, 3) : null)
+}
+function localCard(l, repo) {
+  const where = !l.upstream ? 'not on GitHub yet' : l.ahead || l.behind ? [l.ahead ? `${l.ahead} ahead` : '', l.behind ? `${l.behind} behind` : ''].filter(Boolean).join(', ') : 'up to date with GitHub'
+  return el('section', { class: 'card' },
+    el('h3', {}, l.branch),
+    el('p', { class: 'dim' }, where),
+    l.total ? [el('p', {}, `${plural(l.total, 'changed file')}`), ...fileRows(l.files, l.total, `l-${repo}`, 6)] : el('p', {}, 'No changed files'),
+    l.unpushed.length ? [el('p', { style: { 'margin-top': '8px' } }, 'Not pushed'), el('ul', {}, l.unpushed.slice(0, 8).map(c => el('li', {}, el('span', { class: 'dim num' }, c.sha), el('span', { class: 'grow' }, c.title)))), l.unpushed.length > 8 ? el('p', { class: 'dim' }, `${l.unpushed.length - 8} more`) : null] : null)
+}
+
+function block(b, now, hue, top) {
+  const live = b.runs.some(isLive)
+  const newest = new Map()
+  for (const r of b.runs) if (!newest.has(`${r.name}@${r.branch}`)) newest.set(`${r.name}@${r.branch}`, r)
+  const broken = [...newest.values()].find(r => FAILED.includes(r.conclusion))
+  const mine = (view.sections[b.repo] ??= {})
+  const has = {
+    pulls: b.pulls.length > 0 || b.pullsDenied,
+    actions: b.runs.length > 0 || b.waiting,
+    commits: b.commits.length > 0 || b.commitsDenied,
+    local: b.local !== null,
+  }
+  const open = {
+    pulls: mine.pulls ?? true,
+    actions: mine.actions ?? (live || b.waiting || broken),
+    commits: mine.commits ?? (top && !b.pulls.length),
+    local: mine.local ?? !b.remote,
+  }
+  const last = b.runs.find(isLive) ?? broken ?? b.runs[0]
+  const status = b.waiting && !live ? '○ waiting for a run' : last ? `${mark(last.status, last.conclusion)} ${last.name}${isLive(last) ? ` ${clock(now - last.startedAt)}` : ` · ${ago(now, last.endedAt)}`}` : ''
+  const tab = (id, text, n) => has[id] && el('button', { on: flip(mine, id, open[id]), 'aria-expanded': String(open[id]), id: `b-${b.repo}-${id}` }, `${open[id] ? '▾' : '▸'} ${text}${n ? ` ${n}` : ''}`)
+  const out = el('article', { class: 'block', style: { '--hue': hue } },
+    el('div', { class: 'head' }, el('span', { class: 'dot' }), el('h2', { class: 'grow', title: b.repo }, b.repo.split('/')[1]),
+      el('span', { class: `num ${broken && !live ? 'bad' : ''}` }, status),
+      el('button', { class: 'x', 'aria-label': `Hide ${b.repo}`, id: `b-${b.repo}-hide`, on: () => { snap.repos = snap.repos.filter(x => x !== b); draw(); void load({ hide: b.repo }) } }, '✕')),
+    b.problem ? el('p', { class: 'note' }, b.problem) : null,
+    el('div', { class: 'tabs' }, tab('pulls', 'PR', b.pulls.length), tab('actions', 'Actions', b.runs.length), tab('commits', 'Commits', b.commits.length), tab('local', 'Local', b.local?.total)))
+  if (has.pulls && open.pulls) out.append(...(b.pullsDenied ? [el('p', { class: 'note' }, 'The token cannot read pull requests: it needs Pull requests (read).')] : b.pulls.map(pullCard)))
+  if (has.actions && open.actions) {
+    if (b.waiting && !live) out.append(el('p', { class: 'note' }, 'Waiting for a run…'))
+    out.append(...b.runs.map((r, i) => runCard(r, now, i === 0)))
+  }
+  if (has.commits && open.commits) out.append(...(b.commitsDenied ? [el('p', { class: 'note' }, 'The token cannot read commits: it needs Contents (read).')] : b.commits.map(c => commitCard(c, now))))
+  if (has.local && open.local) out.append(localCard(b.local, b.repo))
+  return out
+}
+
+function draw() {
+  const now = Date.now() - skew
+  const main = document.getElementById('main')
+  // The button in use keeps the keyboard: everything is drawn anew.
+  const focus = document.activeElement?.id
+  const list = snap?.repos ?? []
+  document.getElementById('count').textContent = list.length ? plural(list.length, 'repository') : ''
+  const kids = []
+  if (lost) kids.push(el('p', { class: 'note' }, 'No answer from GitHub Desk; trying again.'))
+  if (snap?.problem) kids.push(el('p', { class: 'note' }, snap.problem))
+  const colours = hues(list.map(b => b.repo))
+  list.forEach((b, i) => kids.push(block(b, now, colours[b.repo], i === 0)))
+  if (snap && !list.length) kids.push(el('p', { class: 'empty' }, 'Nothing yet. Pushes, workflow runs and pull requests of this chat show here.'))
+  if (!snap && !lost) return
+  main.replaceChildren(...kids)
+  if (focus) document.getElementById(focus)?.focus({ preventScroll: true })
+}
+start().catch(() => { lost = true; draw() })
+</script>
+</body>
+</html>

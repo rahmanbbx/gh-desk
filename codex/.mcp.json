@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "gh-desk": {
+      "command": "node",
+      "args": ["./src/server.mjs"],
+      "cwd": ".",
+      "env": { "NODE_USE_ENV_PROXY": "1" },
+      "env_vars": ["CODEX_HOME", "GITHUB_TOKEN", "GH_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "DBUS_SESSION_BUS_ADDRESS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]
+    }
+  }
+}

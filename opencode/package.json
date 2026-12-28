@@ -1,0 +1,30 @@
+{
+  "name": "opencode-gh-desk",
+  "version": "0.13.0",
+  "description": "GitHub Desk for OpenCode: live GitHub Actions runs, commits and pull requests in a panel beside the chat",
+  "type": "module",
+  "license": "MIT",
+  "author": "rahmanbbx",
+  "homepage": "https://github.com/rahmanbbx/gh-desk",
+  "repository": { "type": "git", "url": "git+https://github.com/rahmanbbx/gh-desk.git", "directory": "opencode" },
+  "exports": {
+    ".": "./src/server.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": ["src", "images", "README.md", "LICENSE"],
+  "scripts": {
+    "core": "bun scripts/build-core.ts",
+    "check": "bun scripts/build-core.ts --check",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.7",
+    "@opencode/theme": "2.6.7",
+    "@opentui/core": "0.9.18",
+    "@opentui/solid": "0.9.18",
+    "@types/bun": "1.4.3",
+    "solid-js": "1.9.17",
+    "typescript": "5.9.3"
+  }
+}
