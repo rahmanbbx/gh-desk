@@ -2,6 +2,10 @@
 
 A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" pane opens beside the chat, much like the pane that shows running agents. It shows what is happening on GitHub right now.
 
+<p align="center">
+  <img src="images/pane.gif" width="560" alt="GitHub pane: a ci run goes through its six steps and passes, with a second repository's block below it">
+</p>
+
 - Each repository gets its own block in its own colour.
 - Actions: workflow runs with their jobs and steps (✓ ● ○ ✗), times and a progress bar. When a run ends, a toast says whether it passed or which step failed.
 - Commits: the commits made or pushed during this chat on the branches you pushed to (the last three) and on the default branch, with the files they changed (A, M, D, R) and line counts.
@@ -10,6 +14,21 @@ A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" 
 - A row above the prompt shows the run in progress.
 
 The pane covers the current chat only, so older runs and commits stay out of it.
+
+## What it looks like
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>Actions</b>: steps, times and what failed<br><br><img src="images/actions.png" alt="Actions section: a ci run that failed at Run tests, with the time of each step, and a lint run that passed"></td>
+    <td width="50%" valign="top"><b>Commits</b>: changed files with line counts<br><br><img src="images/commits.png" alt="Commits section: two commits with their added, modified and removed files"></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><b>Pull requests</b>: workflow results and merges<br><br><img src="images/pull-requests.png" alt="PR section: an open pull request with two passed workflows and a merged one"></td>
+    <td width="50%" valign="top"><b>Local</b>: what is changed and not pushed yet<br><br><img src="images/local.png" alt="Local section: a branch two commits ahead of GitHub, three changed files and two commits not pushed"></td>
+  </tr>
+</table>
+
+The pictures are drawn by the mod's own pane code from made-up repositories. Fonts and spacing in your Claude Code differ a little, and in a terminal the pane is made of text characters.
 
 ## OpenCode and Codex
 
@@ -29,22 +48,6 @@ codex plugin add gh-desk@gh-desk
 ```
 
 Codex runs the plugin's hooks only after you trust them, and its README shows where.
-
-## What it looks like
-
-This is the pane in the Claude desktop app after a push to a test repository.
-
-Actions, with the steps of one run open:
-
-<img src="images/actions.png" width="480" alt="GitHub pane, Actions section: two finished ping runs, one with its five steps and their times">
-
-Pull requests:
-
-<img src="images/pull-requests.png" width="480" alt="GitHub pane, PR section: pull request 3 with its branch, file count and passed checks">
-
-Commits:
-
-<img src="images/commits.png" width="480" alt="GitHub pane, Commits section: one commit with the changed file and line counts">
 
 ## What you need
 
