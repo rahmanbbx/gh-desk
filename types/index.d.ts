@@ -70,6 +70,25 @@ export type GhFile = {
   deletions: number
 }
 
+/** One workflow of a PR's head commit. */
+export type GhCheck = { name: string; status: GhStatus; conclusion: GhConclusion; url: string }
+
+/** The clone on this computer: changed files and commits not pushed yet. */
+export type GhLocal = {
+  /** The clone's top folder. */
+  dir: string
+  branch: string
+  /** origin/main, or '' when the branch follows none. */
+  upstream: string
+  ahead: number
+  behind: number
+  /** The first changed files; total counts them all. */
+  files: GhFile[]
+  total: number
+  unpushed: { sha: string; title: string }[]
+  at: number
+}
+
 export type GhPull = {
   number: number
   title: string
@@ -81,6 +100,8 @@ export type GhPull = {
   files: number
   /** ok, fail, running, approval (a fork's PR waits for a maintainer), or none when GitHub has no checks (or no access to them). */
   checks: 'ok' | 'fail' | 'running' | 'approval' | 'none'
+  /** The checks one by one; absent when there are none. */
+  checkList?: GhCheck[]
   /** Absent in state saved before 0.12.2: open. */
   state?: 'open' | 'draft' | 'merged' | 'closed'
 }
@@ -99,7 +120,7 @@ export type GhRepoInfo = {
 }
 
 /** Which sections of a repository's block are open; absent keys take the defaults. */
-export type SectionView = { actions?: boolean; commits?: boolean; pulls?: boolean; more?: boolean }
+export type SectionView = { actions?: boolean; commits?: boolean; pulls?: boolean; more?: boolean; local?: boolean }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -111,6 +132,8 @@ declare module 'claude-code' {
       known: string[]
       /** Clock time of the last tick, for live elapsed times. */
       clock: { now: number }
+      /** Per repository (owner/name): the state of its clone here. */
+      local: Record<string, GhLocal>
       /** Repositories being watched now. */
       watching: string[]
       /** Run ids whose cards show every step. */

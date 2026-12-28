@@ -281,7 +281,8 @@ test('"git push" inside a message is not a push', async ($, on) => {
   await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'git commit -m "then git push"' })
   await $.tool.call({ tool: 'PowerShell', command: 'echo "git push"' })
-  expect(seen.runs.length).toBe(0)
+  // The commit makes the mod look at the clone (Local section), not for a push.
+  expect(seen.runs.filter(r => r.includes('get-url')).length).toBe(0)
   expect(seen.opens).toBe(0)
 })
 

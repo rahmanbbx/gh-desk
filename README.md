@@ -5,7 +5,8 @@ A Claude Code mod. When Claude runs `git push` or starts a workflow, a "GitHub" 
 - Each repository gets its own block in its own colour.
 - Actions: workflow runs with their jobs and steps (✓ ● ○ ✗), times and a progress bar. When a run ends, a toast says whether it passed or which step failed.
 - Commits: the commits made or pushed during this chat on the branches you pushed to (the last three) and on the default branch, with the files they changed (A, M, D, R) and line counts.
-- Pull requests: the ones opened or updated during this chat. A draft, a merged and a closed one say so.
+- Pull requests: the ones opened or updated during this chat. A draft, a merged and a closed one say so. An open one lists its workflows with their results.
+- Local: the clone on your computer, as `git status`, `git diff` and `git log` see it. It shows the branch, how far it is ahead or behind, changed files with line counts, and commits not pushed yet.
 - A row above the prompt shows the run in progress.
 
 The pane covers the current chat only, so older runs and commits stay out of it.
@@ -77,10 +78,12 @@ Do not put a read-only token in `GITHUB_TOKEN` or `GH_TOKEN` if you use the GitH
 ## Usage
 
 - The pane opens by itself after a push, whatever ran it: `git push` in Bash or PowerShell, a script or alias that pushes (its output names the repository), or a quiet push (`-q`, hidden output, a background task, a worktree), which git records in `.git/logs/refs/remotes`. The mod reads those files in the chat's folder, the repositories right under it and any folder Claude works in, after each command, at the end of a turn and every 15 seconds. Git does not record which chat pushed, so such a push counts only when a command or a background task of this chat was running at that moment; a push from another chat or a terminal in the same folder opens nothing by itself. If several chats were running commands at that moment, the one that most likely pushed opens the pane, up to 20 seconds later; if the mod cannot tell which, none does. A background command counts for its first hour, a process left behind with `nohup`, `&` or `Start-Process` for ten minutes. A new commit on a branch the pane follows (pushed from another chat or a terminal) is listed within a minute, with its run, but does not open the pane. A workflow started through the API (`.../dispatches`, a re-run, `gh workflow run`, `gh api`) and a write through a GitHub MCP server (file writes, a new branch, a new or updated PR, a merge, a workflow run or re-run) open it too. So do `gh pr merge`, `gh pr create`, `gh pr reopen`, `gh pr ready`, `gh release create` and the same writes through `gh api`, curl or `Invoke-RestMethod`. For a merge the mod asks GitHub whether the PR really was merged. A merge of the chat's own PR on the website, by auto-merge or by a merge queue is noticed within a minute; a colleague's merge is only listed. A dry run, a rejected or failed push, a deleted branch and "Everything up-to-date" open nothing. A commit marked `[skip ci]` shows no "waiting for a run". A quiet push to a remote with a `pushurl` or `remote.pushDefault` is shown for the repository it went to.
+- `gh run watch` and `gh pr checks --watch` open the pane when they start. `gh pr checks` adds its pull request to the pane without opening it, even if the pull request is older than the chat.
+- `git status`, `git log`, `git diff` and other everyday git commands add the Local section for a GitHub repository. They do not open the pane.
 - `/github` opens the pane. `/github owner/repo` shows a repository. A bare name works too (`/github my-app`): the owner is taken from the token.
 - Claude can call the `mcp__gh-desk__watch` tool after starting a workflow some other way (a dispatch from a script, the web).
 - A block shows only the sections where something happened in this chat: no pull requests, no PR button. Pull requests open by themselves and the commits then fold into a button. Actions is open while a run is live or awaited, and stays open when the latest run of a workflow failed. Without a pull request, the commits are open on the top block.
-- The PR, Actions and Commits buttons open and close those sections, and your choice stays for the chat. The ✕ in the top right corner hides the block.
+- The PR, Actions, Commits and Local buttons open and close those sections, and your choice stays for the chat. The ✕ in the top right corner hides the block.
 
 The mod's log is `~/.claude/mods-logs/gh-desk.log`.
 

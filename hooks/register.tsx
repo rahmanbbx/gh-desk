@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { GhCommit, GhFile, GhJob, GhPull, GhRepoInfo, GhRun, GhStep, SectionView } from '../types'
+import type { GhCommit, GhFile, GhJob, GhPull, GhRepoInfo, GhRun, GhStep, SectionView, GhCheck, GhLocal } from '../types'
 
 const NAME = 'gh-desk'
 // How often the mod looks for a new chat (/clear, a resume).
@@ -13,11 +13,14 @@ const TITLE = 'GitHub'
 const RUNS = { plugin: 'gh-desk', key: 'runs' } as const
 const CLOCK = { plugin: 'gh-desk', key: 'clock' } as const
 const WATCHING = { plugin: 'gh-desk', key: 'watching' } as const
+const LOCAL = { plugin: 'gh-desk', key: 'local' } as const
 const OPEN = { plugin: 'gh-desk', key: 'open' } as const
 const OPEN_COMMITS = { plugin: 'gh-desk', key: 'openCommits' } as const
 const SECTIONS = { plugin: 'gh-desk', key: 'sections' } as const
 const SINCE = { plugin: 'gh-desk', key: 'since' } as const
 // Commits a block lists before "N more commits".
+// How many checks a PR card lists.
+const MAX_CHECK_ROWS = 6
 const SHOW_COMMITS = 2
 
 // Block colours, as Helper Desk's cards; red and green stay for failure and success.
@@ -196,8 +199,11 @@ async function switchSession($: EngineInterface): Promise<boolean> {
   pendingRefresh.clear()
   pollFails.clear()
   pollPause.clear()
+  localDirs.clear()
+  askedPulls.clear()
   await $.state.set(SINCE, sessionSince)
   await $.state.set(REPOS, [])
+  await $.state.set(LOCAL, {})
   await saveKnown($)
   await publish($)
   syncInfoTimer($)
@@ -434,7 +440,7 @@ const pullFiles = new Map<string, number>()
 // Repository → when GitHub said 403 to its PRs: asked again after PULLS_RETRY_MS (the token may be fixed).
 const pullsForbidden = new Map<string, number>()
 const PULLS_RETRY_MS = 10 * 60_000
-const pullChecks = new Map<string, { checks: GhPull['checks']; at: number }>()
+const pullChecks = new Map<string, { checks: GhPull['checks']; list: GhCheck[]; at: number }>()
 // A settled PR check is asked again after this long (the minute refresh skips one round).
 const PULL_CHECKS_TTL_MS = 90_000
 const defaultBranch = new Map<string, string>()
@@ -462,6 +468,9 @@ function dropBranch(repo: string, branch: string) {
 const pushedFrom = new Map<string, string>()
 // "owner/name#12": PRs this chat opened or merged, and merges the pane was already told of.
 const ownPulls = new Set<string>()
+// PRs this chat asked about with `gh pr checks` (owner/name#7, or owner/name@branch when no number
+// was typed): shown whatever their date.
+const askedPulls = new Set<string>()
 const toldMerges = new Set<string>()
 // "owner/name@branch": the newest commit the last refresh saw there.
 const branchHead = new Map<string, string>()
@@ -642,9 +651,17 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
     const prev = cur.find(r => r.repo === repo)
     return { repo, branch, commits, pulls: prev?.pulls ?? [], pullsDenied: prev?.pullsDenied ?? false, ...(commitsDenied ? { commitsDenied } : {}), fetchedAt: await $.clock.now() }
   }
-  const pullsRaw = pr.data
+  const pullsRaw: any[] = Array.isArray(pr.data) ? [...pr.data] : []
   const pulls: GhPull[] = []
   const pullKey = (p: any) => `${repo}#${Number(p.number)}`
+  const isAsked = (p: any) => askedPulls.has(pullKey(p)) || (p.state !== 'closed' && askedPulls.has(`${repo}@${String(p.head?.ref ?? '')}`))
+  // An older PR is not among the latest ones: fetched by its number.
+  for (const key of pr.data ? askedPulls : []) {
+    const num = key.startsWith(`${repo}#`) ? Number(key.slice(repo.length + 1)) : 0
+    if (!num || pullsRaw.some(p => Number(p.number) === num)) continue
+    const one = await gh($, `/repos/${repo}/pulls/${num}`, true)
+    if (one?.number) pullsRaw.push(one)
+  }
   const followed = new Set([branch, pushedBranch.get(repo), ...(moreBranches.get(repo) ?? [])])
   const isOwn = (p: any) =>
     ownPulls.has(pullKey(p)) ||
@@ -652,10 +669,10 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
   const wasShown = (p: any) => shownInfo?.pulls.find(x => x.number === Number(p.number))
   const isOpen = (p: any) => p.state !== 'closed' && !p.merged_at
   // This chat only: open PRs updated since it began, and its own or shown ones that were merged or closed since.
-  const freshPulls = (Array.isArray(pullsRaw) ? pullsRaw : [])
-    .filter(p => (isOpen(p) ? ms(p.updated_at) : isOwn(p) || wasShown(p) ? ms(p.merged_at) || ms(p.closed_at) : 0) >= sessionSince - SLACK_MS)
+  const freshPulls = pullsRaw
+    .filter(p => isAsked(p) || (isOpen(p) ? ms(p.updated_at) : isOwn(p) || wasShown(p) ? ms(p.merged_at) || ms(p.closed_at) : 0) >= sessionSince - SLACK_MS)
     // Its own first: five busy PRs of others must not hide them.
-    .sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || Number(isOwn(b)) - Number(isOwn(a)))
+    .sort((a, b) => Number(isAsked(b)) - Number(isAsked(a)) || Number(isOpen(b)) - Number(isOpen(a)) || Number(isOwn(b)) - Number(isOwn(a)))
     .slice(0, KEEP_PULLS)
   for (const p of freshPulls) {
     // Merged on the website, by auto-merge or a queue: the merge commit and its runs are on the base branch.
@@ -687,10 +704,20 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
     // turns red to green (or the first look came before every workflow had started).
     const cached = pullChecks.get(key)
     let checks: GhPull['checks'] = cached?.checks ?? 'none'
+    let checkList: GhCheck[] = cached?.list ?? []
     if ((!cached || (await $.clock.now()) - cached.at >= PULL_CHECKS_TTL_MS) && headSha && isOpen(p)) {
       const ar = await gh($, `/repos/${repo}/actions/runs?head_sha=${headSha}&per_page=20`, true)
       const items: any[] = Array.isArray(ar?.workflow_runs) ? ar.workflow_runs : []
       if (items.length) {
+        // One line per workflow, its newest run (GitHub lists the newest first).
+        const names = new Set<string>()
+        checkList = []
+        for (const x of items) {
+          const name = String(x.name ?? '')
+          if (!name || names.has(name)) continue
+          names.add(name)
+          checkList.push({ name, status: String(x.status ?? '') as GhCheck['status'], conclusion: (x.conclusion ?? null) as GhCheck['conclusion'], url: String(x.html_url ?? '') })
+        }
         if (items.some(x => x.status !== 'completed')) checks = 'running'
         else if (items.some(x => ['failure', 'timed_out', 'cancelled', 'startup_failure'].includes(String(x.conclusion)))) checks = 'fail'
         // A fork's PR waits for a maintainer: nothing failed.
@@ -698,7 +725,7 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
         else checks = 'ok'
       }
       // "No runs" right after a PR opens may only mean GitHub has not started them yet.
-      if (ar && checks !== 'running' && (items.length || (await $.clock.now()) - ms(p.updated_at) > 120_000)) pullChecks.set(key, { checks, at: await $.clock.now() })
+      if (ar && checks !== 'running' && (items.length || (await $.clock.now()) - ms(p.updated_at) > 120_000)) pullChecks.set(key, { checks, list: checkList, at: await $.clock.now() })
     }
     pulls.push({
       number,
@@ -709,6 +736,7 @@ async function loadRepo($: EngineInterface, repo: string): Promise<GhRepoInfo | 
       url: String(p.html_url ?? ''),
       files: files ?? -1,
       checks: isOpen(p) ? checks : 'none',
+      ...(isOpen(p) && checkList.length ? { checkList } : {}),
       state: p.merged_at ? 'merged' : !isOpen(p) ? 'closed' : p.draft === true ? 'draft' : 'open',
     })
   }
@@ -1210,6 +1238,7 @@ async function resolveRepo($: EngineInterface, input: string, exact = false): Pr
 async function forget($: EngineInterface, repo: string) {
   known = known.filter(r => r !== repo)
   watches.delete(repo)
+  await dropLocal($, repo)
   dropHeads(repo)
   runs = runs.filter(r => r.repo !== repo)
   await saveKnown($)
@@ -1258,7 +1287,8 @@ async function watch($: EngineInterface, given: string, why: string, branch?: st
     // A watch already waiting a full grace keeps it: a [skip ci] text must not cut a real wait short.
     const until = now + (opts.quick ? SKIP_LOOK_MS : GRACE_MS)
     // The watch tool asks again for what it already follows: the run it found stays found, or the pane waits for another.
-    const byTool = why === 'tool'
+    // `gh run watch` follows a run that may have started long before.
+    const byTool = why === 'tool' || why === 'gh run watch'
     watches.set(repo, {
       since: w ? Math.min(w.since, start) : start,
       until: opts.quick && w ? Math.max(w.until, until) : until,
@@ -1279,6 +1309,138 @@ async function watch($: EngineInterface, given: string, why: string, branch?: st
   $.clock.after(3000, () => {
     void poll($).catch(err => log($, `poll: ${String(err)}`))
   })
+}
+
+// --- The clone on this computer: what git status, git diff and git log of unpushed commits say ---
+
+// The git commands that show Claude works in a clone.
+const LOCAL_GIT = new Set(['status', 'log', 'diff', 'show', 'add', 'rm', 'mv', 'commit', 'checkout', 'switch', 'restore', 'reset', 'stash', 'merge', 'rebase', 'cherry-pick', 'revert', 'pull', 'fetch', 'push'])
+const MAX_LOCAL = 5
+const LOCAL_WAIT_MS = 1000
+const LOCAL_TIMEOUT_MS = 15_000
+const KEEP_LOCAL_FILES = 50
+const KEEP_UNPUSHED = 20
+// owner/name -> the top folder of the clone used last.
+const localDirs = new Map<string, string>()
+let localTimer: { cancel: () => void } | null = null
+let localQueue: Promise<void> = Promise.resolve()
+
+// Reads git status --porcelain=v2 --branch -z and git diff HEAD --numstat -z.
+function readLocal(status: string, numstat: string): Pick<GhLocal, 'branch' | 'upstream' | 'ahead' | 'behind' | 'files'> {
+  const sizes = new Map<string, [number, number]>()
+  const n = numstat.split('\0')
+  for (let i = 0; i < n.length; i += 1) {
+    const m = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(n[i]!)
+    if (!m) continue
+    // A rename: the name is empty and the old and the new one follow.
+    const name = m[3] || n[(i += 2)] || ''
+    // A binary file has no line counts ("-").
+    sizes.set(name, [Number(m[1]) || 0, Number(m[2]) || 0])
+  }
+  const res = { branch: '', upstream: '', ahead: 0, behind: 0, files: [] as GhFile[] }
+  const add = (name: string, st: string) => {
+    const [additions, deletions] = sizes.get(name) ?? [0, 0]
+    res.files.push({ name, status: st, additions, deletions })
+  }
+  const s = status.split('\0')
+  for (let i = 0; i < s.length; i += 1) {
+    const l = s[i]!
+    if (l.startsWith('# branch.head ')) res.branch = l.slice(14)
+    else if (l.startsWith('# branch.upstream ')) res.upstream = l.slice(18)
+    else if (l.startsWith('# branch.ab ')) {
+      const m = /\+(\d+) -(\d+)/.exec(l)
+      if (m) [res.ahead, res.behind] = [Number(m[1]), Number(m[2])]
+    } else if (l.startsWith('? ')) add(l.slice(2), 'untracked')
+    else if (l.startsWith('u ')) add(l.split(' ').slice(10).join(' '), 'conflict')
+    else if (l.startsWith('1 ')) {
+      const xy = l.slice(2, 4)
+      add(l.split(' ').slice(8).join(' '), xy.includes('D') ? 'removed' : xy.includes('A') ? 'added' : 'modified')
+    } else if (l.startsWith('2 ')) {
+      add(l.split(' ').slice(9).join(' '), 'renamed')
+      // The old name follows.
+      i += 1
+    }
+  }
+  return res
+}
+
+async function loadLocal($: EngineInterface, repo: string, top: string) {
+  // No optional locks: a look must not get in the way of Claude's own git commands.
+  const run = (args: string[]) => $.process.run(['git', '--no-optional-locks', '-C', top, ...args], { timeoutMs: LOCAL_TIMEOUT_MS }).catch(() => null)
+  const st = await run(['status', '--porcelain=v2', '--branch', '-z'])
+  // The folder is gone or git is busy: what the pane shows stays.
+  if (!st || st.exitCode !== 0) return
+  // No commit yet: these two fail and stay empty.
+  const diff = await run(['diff', 'HEAD', '--numstat', '-z', '--no-ext-diff', '--no-textconv'])
+  const log = await run(['log', '-n', String(KEEP_UNPUSHED), '--format=%h%x09%s', 'HEAD', '--not', '--remotes'])
+  const got = readLocal(String(st.stdout), diff?.exitCode === 0 ? String(diff.stdout) : '')
+  const unpushed = log?.exitCode === 0
+    ? String(log.stdout).split('\n').filter(l => l.includes('\t')).map(l => ({ sha: l.slice(0, l.indexOf('\t')), title: l.slice(l.indexOf('\t') + 1).trim() }))
+    : []
+  // Hidden, or another clone taken, while git answered.
+  if (localDirs.get(repo) !== top) return
+  const { value: cur = {} } = await $.state.get(LOCAL)
+  await $.state.set(LOCAL, { ...cur, [repo]: { ...got, dir: top, files: got.files.slice(0, KEEP_LOCAL_FILES), total: got.files.length, unpushed, at: await $.clock.now() } })
+}
+
+// The clone in `dir` was used: its state shows in the pane. The pane does not open for it.
+async function lookLocal($: EngineInterface, dir: string) {
+  const root = isAbs(dir) ? '' : await $.session.root().catch(() => '')
+  const cwd = isAbs(dir) ? dir : dir ? normPath(`${root}/${dir}`) : root
+  const git = (args: string[]) => $.process.run(['git', '-C', cwd, ...args]).catch(() => null)
+  const remotes = await git(['remote', '-v'])
+  if (!remotes || remotes.exitCode !== 0) return
+  // origin first, else the first remote on GitHub.
+  const lines = String(remotes.stdout).split('\n').map(l => /^(\S+)\t(\S+) \(fetch\)/.exec(l)).filter(m => m !== null)
+  lines.sort((x, y) => Number(y[1] === 'origin') - Number(x[1] === 'origin'))
+  let given: string | null = null
+  for (const m of lines) given ??= repoInText(await githubUrl($, m[2]!))
+  if (!given) return
+  const out = await git(['rev-parse', '--show-toplevel'])
+  const top = out?.exitCode === 0 ? String(out.stdout).trim() : ''
+  if (!top) return
+  const repo = known.find(k => k.toLowerCase() === given.toLowerCase()) ?? [...localDirs.keys()].find(k => k.toLowerCase() === given.toLowerCase()) ?? given
+  localDirs.delete(repo)
+  localDirs.set(repo, top)
+  while (localDirs.size > MAX_LOCAL) await dropLocal($, localDirs.keys().next().value!)
+}
+
+async function dropLocal($: EngineInterface, repo: string) {
+  localDirs.delete(repo)
+  const { value: cur = {} } = await $.state.get(LOCAL)
+  if (!(repo in cur)) return
+  const { [repo]: _gone, ...rest } = cur
+  await $.state.set(LOCAL, rest)
+}
+
+// Files or commits may have changed. Several calls in a row make one look, and looks never overlap.
+function localSoon($: EngineInterface) {
+  if (!localDirs.size || localTimer) return
+  localTimer = $.clock.after(LOCAL_WAIT_MS, () => {
+    localTimer = null
+    localQueue = localQueue
+      .then(async () => {
+        for (const [repo, top] of [...localDirs]) await loadLocal($, repo, top)
+      })
+      .catch(err => log($, `local: ${String(err)}`))
+  })
+}
+
+// `gh pr checks`: the PR shows with its checks as they are now.
+async function checksCalled($: EngineInterface, repo: string, c: WriteCmd) {
+  let head = c.head
+  if (!c.num && !head) {
+    // No PR named: the one of the branch checked out.
+    const root = isAbs(c.dir) ? '' : await $.session.root().catch(() => '')
+    const cwd = isAbs(c.dir) ? c.dir : c.dir ? normPath(`${root}/${c.dir}`) : root
+    const out = await $.process.run(['git', '-C', cwd, 'symbolic-ref', '--short', '-q', 'HEAD']).catch(() => null)
+    head = out?.exitCode === 0 ? String(out.stdout).trim() : ''
+  }
+  if (!c.num && !head) return
+  askedPulls.add(c.num ? `${repo}#${c.num}` : `${repo}@${head}`)
+  // Asked now: the answer kept from before is not good enough.
+  for (const k of [...pullChecks.keys()]) if (k.startsWith(`${repo}#`)) pullChecks.delete(k)
+  await follow($, repo)
 }
 
 // Looks at a followed repository again in a moment: a PR was closed or edited, a branch deleted.
@@ -1469,9 +1631,10 @@ type StartCmd = { dir: string; text: string; repo: string | null; seq: number }
 // What a gh command or an API call changes on GitHub besides a push and a workflow start.
 // merge: a PR is merged. create: a PR is opened. runs: something that can start runs.
 // refresh: only what the pane lists changes.
-type WriteKind = 'merge' | 'create' | 'runs' | 'refresh'
+// watch and checks change nothing: `gh run watch` and `gh pr checks` ask for a live look.
+type WriteKind = 'merge' | 'create' | 'runs' | 'refresh' | 'watch' | 'checks'
 type WriteCmd = StartCmd & { kind: WriteKind; num: number; head: string; auto: boolean }
-type Reading = { pushes: PushCmd[]; dispatches: StartCmd[]; writes: WriteCmd[]; dirs: string[]; end: string }
+type Reading = { pushes: PushCmd[]; dispatches: StartCmd[]; writes: WriteCmd[]; dirs: string[]; looks: string[]; end: string }
 // Counts the commands read: one with a later command after it may have worked although the
 // whole call failed (`gh workflow run ci.yml && npm test`).
 let cmdSeq = 0
@@ -1522,7 +1685,17 @@ function ghWrite(args: Word[]): { kind: WriteKind; target: Word | null; auto: bo
       if (PR_VALUED.has(args[i]!.v)) i += 1
     } else target = args[i]!
   }
+  if (a0 === 'run' && a1 === 'watch') return out('watch')
   if (a0 === 'pr') {
+    if (a1 === 'checks') {
+      // Its own options with a value: the word after them is not the PR.
+      let pr: Word | null = null
+      for (let i = 2; i < args.length && !pr; i += 1) {
+        if (args[i]!.q || !args[i]!.v.startsWith('-')) pr = args[i]!
+        else if (/^(?:-i|--interval|--json|-q|--jq|-t|--template)$/.test(args[i]!.v)) i += 1
+      }
+      return out('checks', { target: pr, auto: has('--watch') })
+    }
     if (a1 === 'merge') return has('--disable-auto') ? out('refresh') : out('merge', { target, auto: has('--auto') })
     if (a1 === 'create' || a1 === 'new') {
       if (has('--dry-run', '--web', '-w')) return null
@@ -2143,7 +2316,7 @@ function readsOnly(cmd: string, ps: boolean): boolean {
 // Every git push and every workflow start of a command, each with the folder it runs in.
 // start: the folder the command begins in.
 function readShell(cmd: string, ps: boolean, depth = 0, start = ''): Reading {
-  const res: Reading = { pushes: [], dispatches: [], writes: [], dirs: [], end: start }
+  const res: Reading = { pushes: [], dispatches: [], writes: [], dirs: [], looks: [], end: start }
   // for r in a b: what $r stands for in the loop's body.
   const loops = new Map<string, string[]>()
   let cwd = start
@@ -2156,11 +2329,15 @@ function readShell(cmd: string, ps: boolean, depth = 0, start = ''): Reading {
   const note = (d: string) => {
     if (d && d !== NO_DIR && res.dirs.length < 8 && !res.dirs.includes(d)) res.dirs.push(d)
   }
+  const look = (d: string) => {
+    if (d !== NO_DIR && res.looks.length < MAX_LOCAL && !res.looks.includes(d)) res.looks.push(d)
+  }
   const merge = (r: Reading) => {
     res.pushes.push(...r.pushes.slice(0, Math.max(0, MAX_CMDS - res.pushes.length)))
     res.dispatches.push(...r.dispatches.slice(0, Math.max(0, MAX_CMDS - res.dispatches.length)))
     res.writes.push(...r.writes.slice(0, Math.max(0, MAX_CMDS - res.writes.length)))
     for (const d of r.dirs) note(d)
+    for (const d of r.looks) look(d)
   }
 
   const gitCmd = (args: Word[], env: Map<string, string>) => {
@@ -2184,6 +2361,7 @@ function readShell(cmd: string, ps: boolean, depth = 0, start = ''): Reading {
     if (wt !== undefined) dir = wt === NO_DIR ? NO_DIR : joinDir(dir, wt)
     else if (gd !== undefined) dir = gd === NO_DIR ? NO_DIR : joinDir(dir, gd.replace(/(?:^|[\\/])\.git[\\/]*$/, ''))
     const sub = args[j]
+    if (sub && !sub.x && LOCAL_GIT.has(sub.v)) look(dir)
     if (sub?.v !== 'push' || sub.x) return
     // Flags of the push itself: -n / --dry-run and --help send nothing to GitHub.
     let stop = false
@@ -3355,6 +3533,14 @@ export const register: Register = on => {
         .catch(err => log($, `session: ${String(err)}`))
     })
     // In the background: the chat must not wait for a folder scan.
+    // After /reload-plugins the clones are known from the pane's own state.
+    void $.state
+      .get(LOCAL)
+      .then(({ value = {} }) => {
+        for (const [repo, l] of Object.entries(value)) if (!localDirs.has(repo)) localDirs.set(repo, l.dir)
+        localSoon($)
+      })
+      .catch(err => log($, `local: ${String(err)}`))
     void seedRepos($).catch(err => log($, `seed: ${String(err)}`))
     return next(e)
   })
@@ -3363,6 +3549,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     void checkSession($).catch(err => log($, `session: ${String(err)}`))
     void checkRefs($).catch(err => log($, `refs: ${String(err)}`))
+    localSoon($)
     return next(e)
   })
 
@@ -3429,6 +3616,19 @@ export const register: Register = on => {
       : tool.startsWith('mcp__')
         ? openSpan(calledAt, `${tool.replace(/_/g, ' ')} ${JSON.stringify(args) ?? ''}`)
         : null
+    // `gh run watch` and `gh pr checks --watch` end when the run does: the pane must follow it from the start.
+    if (shell && /\bgh\b[\s\S]*\bwatch\b/.test(String(args.command ?? ''))) {
+      const asked = readShell(String(args.command), tool === 'PowerShell', 0, shellDirs.get(tool) ?? '').writes.filter(c => c.kind === 'watch' || (c.kind === 'checks' && c.auto))
+      void (async () => {
+        for (const c of asked) {
+          const repo = c.repo ?? (await repoOfGh($, c.dir))
+          if (!repo) continue
+          const same = known.find(k => k.toLowerCase() === repo.toLowerCase()) ?? repo
+          if (c.kind === 'checks') await checksCalled($, same, c)
+          await watch($, same, 'gh run watch', undefined, undefined, false, { quick: true })
+        }
+      })().catch(err => log($, `gh watch: ${String(err)}`))
+    }
     let ran: Awaited<ReturnType<typeof next>> | undefined
     try {
       ran = await next(e)
@@ -3553,6 +3753,14 @@ export const register: Register = on => {
         // PRs merged, opened or changed, releases and files written with gh or the API.
         const refused = refusals(said) > 0 || GH_REFUSED.test(said)
         for (const c of read.writes) {
+          // Followed since before the command ran.
+          if (c.kind === 'watch') continue
+          if (c.kind === 'checks') {
+            // It exits with an error when a check failed or still runs: that is an answer too.
+            const repo = c.repo ?? (await repoOfGh($, c.dir))
+            if (repo) await checksCalled($, known.find(k => k.toLowerCase() === repo.toLowerCase()) ?? repo, c)
+            continue
+          }
           if (failed && c.seq >= lastSeq) continue
           // gh prints the address of the PR it opened: the surest answer.
           const made = c.kind === 'create' ? /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/.exec(said) : null
@@ -3576,6 +3784,14 @@ export const register: Register = on => {
         // A path only named is not worth a look on the timer when no repository is there.
         for (const d of pathsIn(cmd)) await addRepoDir($, d, calledAt || undefined, undefined, true, true)
         await checkRefs($)
+        if (read.looks.length) {
+          void (async () => {
+            for (const d of read.looks) await lookLocal($, d)
+            localSoon($)
+          })().catch(err => log($, `local: ${String(err)}`))
+        } else if (!readsOnly(cmd, tool === 'PowerShell')) localSoon($)
+      } else if (/^(?:Edit|Write|NotebookEdit)$/.test(tool)) {
+        localSoon($)
       } else if (githubChange(tool, args) && ran.isError !== true) {
         refreshSoon($, `${String(args.owner)}/${String(args.repo)}`)
       } else if (githubWrite(tool, args) && ran.isError !== true && !toolRefused(ran.result)) {
@@ -3642,6 +3858,7 @@ ${String(args.commit_message ?? '')}`)
     const { value: openCommits = [] } = await $.state.get(OPEN_COMMITS)
     const { value: sections = {} } = await $.state.get(SECTIONS)
     const { value: knownList = [] } = other ? { value: [] as string[] } : await $.state.get(KNOWN)
+    const { value: locals = {} } = other ? { value: {} as Record<string, GhLocal> } : await $.state.get(LOCAL)
     const { value: since = 0 } = await $.state.get(SINCE)
     const width = Math.max(30, e.props.bodyColumns)
     // A block's border and padding take 4 columns, a card inside it 4 more.
@@ -3650,7 +3867,7 @@ ${String(args.commit_message ?? '')}`)
 
     // One block per repository: those with a run, a watch or commits, the newest activity first.
     const repos: string[] = []
-    for (const r of [...list.filter(x => isLive(x.status)).map(x => x.repo), ...watching, ...knownList, ...list.map(x => x.repo), ...infos.map(x => x.repo)]) {
+    for (const r of [...list.filter(x => isLive(x.status)).map(x => x.repo), ...watching, ...knownList, ...list.map(x => x.repo), ...infos.map(x => x.repo), ...Object.keys(locals)]) {
       if (!repos.includes(r)) repos.push(r)
     }
     const lastAt = (repo: string) =>
@@ -3762,10 +3979,10 @@ ${String(args.commit_message ?? '')}`)
       )
     }
 
-    const FILE_MARK: Record<string, string> = { added: 'A', removed: 'D', renamed: 'R', copied: 'C' }
+    const FILE_MARK: Record<string, string> = { added: 'A', removed: 'D', renamed: 'R', copied: 'C', untracked: '?', conflict: 'U' }
     const fileRow = (sha: string, f: GhFile, i: number, hue: string) => {
       const letter = FILE_MARK[f.status] ?? 'M'
-      const color = f.status === 'removed' ? BAD : hue
+      const color = f.status === 'removed' || f.status === 'conflict' ? BAD : hue
       const plus = f.additions > 0 ? `+${f.additions}` : ''
       const minus = f.deletions > 0 ? `−${f.deletions}` : ''
       const sizeW = (plus ? plus.length + 1 : 0) + minus.length
@@ -3859,7 +4076,54 @@ ${String(args.commit_message ?? '')}`)
           <Text dimColor wrap="truncate-end">
             {cut(meta, cw)}
           </Text>
+          {(p.checkList ?? []).slice(0, MAX_CHECK_ROWS).map((c, i) => (
+            <Text key={`pc-${p.number}-${i}`} color={tintOf(c.status, c.conclusion, hue)} wrap="truncate-end">
+              {cut(`${markOf(c.status, c.conclusion)} ${c.name}`, cw)}
+            </Text>
+          ))}
+          {(p.checkList?.length ?? 0) > MAX_CHECK_ROWS ? <Text dimColor>{`${plural(p.checkList!.length - MAX_CHECK_ROWS, 'more check', 'more checks')}`}</Text> : null}
           {p.url ? <Link key={`pl-${p.number}`} href={p.url} label="Open PR" /> : null}
+        </Box>
+      )
+    }
+
+    const localCard = (repo: string, l: GhLocal, hue: string) => {
+      const openKey = `${repo}@local`
+      const isOpen = openCommits.includes(openKey)
+      const files = isOpen ? l.files : l.files.slice(0, SHOW_FILES)
+      const ups = isOpen ? l.unpushed : l.unpushed.slice(0, SHOW_FILES)
+      const hidden = l.files.length > SHOW_FILES || l.unpushed.length > SHOW_FILES
+      const away = [l.ahead ? `${l.ahead} ahead` : '', l.behind ? `${l.behind} behind` : ''].filter(Boolean).join(', ')
+      const meta = [l.branch === '(detached)' ? 'detached HEAD' : l.branch, !l.upstream ? 'no upstream' : away ? `${l.upstream}: ${away}` : '', ago(clk.now, l.at)].filter(Boolean).join(' · ')
+      return (
+        <Box key={`l-${repo}`} flexDirection="column" width={bw} marginTop={1} marginBottom={1} borderStyle="round" borderColor={hue} paddingX={1}>
+          <Text bold wrap="truncate-end">
+            {l.total ? `${filesWord(l.total)} changed` : 'No local changes'}
+          </Text>
+          <Text dimColor wrap="truncate-end">
+            {cut(meta, cw)}
+          </Text>
+          {files.map((f, i) => fileRow(`local-${repo}`, f, i, hue))}
+          {isOpen && l.total > l.files.length ? <Text dimColor>{`${filesWord(l.total - l.files.length)} more`}</Text> : null}
+          {ups.length ? <Text dimColor>{`Not pushed: ${plural(l.unpushed.length, 'commit', 'commits')}`}</Text> : null}
+          {ups.map(c => (
+            <Box key={`u-${repo}-${c.sha}`} flexDirection="row" justifyContent="space-between" width={cw}>
+              <Box width={Math.max(4, cw - c.sha.length - 1)}>
+                <Text wrap="truncate-end">{cut(c.title, Math.max(4, cw - c.sha.length - 1))}</Text>
+              </Box>
+              <Text dimColor>{c.sha}</Text>
+            </Box>
+          ))}
+          {hidden ? (
+            <Button
+              key={`morel-${repo}`}
+              label={isOpen ? 'Collapse' : 'Show all'}
+              onPress={async () => {
+                const { value: cur = [] } = await $.state.get(OPEN_COMMITS)
+                await $.state.set(OPEN_COMMITS, cur.includes(openKey) ? cur.filter(x => x !== openKey) : [...cur, openKey])
+              }}
+            />
+          ) : null}
         </Box>
       )
     }
@@ -3882,6 +4146,9 @@ ${String(args.commit_message ?? '')}`)
       const showActions = hasActions && (view.actions ?? (liveRuns.length > 0 || isWaiting || failed.size > 0))
       const showPulls = hasPulls && (view.pulls ?? true)
       const showCommits = hasCommits && (view.commits ?? (index === 0 && !hasPulls))
+      // The clone: open by itself only when nothing from GitHub takes the block.
+      const local = locals[repo]
+      const showLocal = Boolean(local) && (view.local ?? (index === 0 && !hasActions && !hasPulls && !hasCommits))
       const showAll = view.more ?? false
       // What runs now, else what is broken, else the newest: a green run must not cover a red one.
       const head = liveRuns[0] ?? repoRuns.find(x => failed.has(x.id)) ?? repoRuns[0]
@@ -3920,24 +4187,26 @@ ${String(args.commit_message ?? '')}`)
               />
             </Box>
           </Box>
-          {hasPulls || hasActions || hasCommits ? (
+          {hasPulls || hasActions || hasCommits || local ? (
             <Box flexDirection="row" gap={1} marginTop={1}>
               {hasPulls ? tab(`PR ${info?.pulls.length ?? 0}`, showPulls, 'pulls') : null}
               {hasActions ? tab(`Actions ${repoRuns.length}`, showActions, 'actions') : null}
               {hasCommits ? tab(`Commits ${info?.commits.length ?? 0}`, showCommits, 'commits') : null}
+              {local ? tab(`Local ${local.total + local.unpushed.length}`, showLocal, 'local') : null}
             </Box>
           ) : null}
-          {!hasActions && !hasCommits && !hasPulls ? (
+          {!hasActions && !hasCommits && !hasPulls && !local ? (
             <Box flexDirection="row" justifyContent="space-between" width={bw}>
               <Text dimColor wrap="truncate-end">{info ? 'Nothing in this chat yet.' : 'Loading…'}</Text>
               {info ? <Link key={`all-${repo}`} href={`https://github.com/${repo}/commits/${info.branch.split('/').map(encodeURIComponent).join('/')}`} label="All commits" /> : null}
             </Box>
           ) : null}
-          {!showActions && !showCommits && !showPulls && last ? (
+          {!showActions && !showCommits && !showPulls && !showLocal && last ? (
             <Text dimColor wrap="truncate-end">
               {cut(`Last commit: ${last.title} · ${last.sha} · ${ago(clk.now, last.at)}`, bw)}
             </Text>
           ) : null}
+          {local && showLocal ? localCard(repo, local, hue) : null}
           {showPulls ? (
             <Box key={`pr-${repo}`} flexDirection="column" width={bw} marginTop={1}>
               {(info?.pulls ?? []).map(p => pullCard(repo, p, hue))}
