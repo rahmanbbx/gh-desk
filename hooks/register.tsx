@@ -331,7 +331,7 @@ async function readToken($: EngineInterface): Promise<string | null> {
     const project = root ? Object.entries(conf?.projects ?? {}).find(([dir]) => tidy(dir) === root)?.[1] : undefined
     token = null
     for (const at of [project, conf] as Array<{ mcpServers?: { github?: { headers?: { Authorization?: unknown } } } } | undefined>) {
-      token ??= /(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}/.exec(String(at?.mcpServers?.github?.headers?.Authorization ?? ''))?.[0] ?? null
+      token ??= /(?:github_pat_|gh[pousr]_)[A-Za-z0-9_.-]{20,}/.exec(String(at?.mcpServers?.github?.headers?.Authorization ?? ''))?.[0] ?? null
     }
   } catch {
     // No file, or not JSON right now (being rewritten): looked at again after TOKEN_MISSING_MS.
@@ -343,7 +343,7 @@ async function readToken($: EngineInterface): Promise<string | null> {
 }
 
 // Never let a token or an auth header reach the log.
-const redact = (s: string) => s.replace(/github_pat_\w+|gh[pousr]_\w+|(bearer|basic|token)\s+\S+/gi, '[hidden]').replace(/\/\/[^\s/@]+@/g, '//[hidden]@')
+const redact = (s: string) => s.replace(/github_pat_[\w.-]+|gh[pousr]_[\w.-]+|\b(bearer|basic|token)\s+\S+/gi, '[hidden]').replace(/\/\/[^\s/@]+@/g, '//[hidden]@')
 
 type GhResult = { status: number; data: any | null }
 

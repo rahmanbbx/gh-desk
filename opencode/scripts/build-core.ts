@@ -19,21 +19,12 @@ const WORDS: [from: string, to: string][] = [
   ['The mod checks again every 10 minutes.', 'The plugin checks again every 10 minutes.'],
 ]
 
-// GitHub's newer tokens (those of Actions and GitHub Apps since 2026) also have dots and dashes:
-// cut at the first one, a token is refused, and hidden only so far, its end is written to the log.
-const TOKENS: [from: string, to: string][] = [
-  ['(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}', '(?:github_pat_|gh[pousr]_)[A-Za-z0-9_.-]{20,}'],
-  ['github_pat_\\w+|gh[pousr]_\\w+', 'github_pat_[\\w.-]+|gh[pousr]_[\\w.-]+'],
-  // The source has a backspace character here where \b was meant, so "Bearer ..." was not hidden.
-  ['\x08(bearer|basic|token)', '\\b(bearer|basic|token)'],
-]
-
 // Claude Code keeps one shell per chat, so a cd lasts. OpenCode says where each command starts.
 const FOLDER = { from: 'shellDirs.get(tool)', to: 'args.startDir', times: 3 }
 
 export function buildCore(source: string): string {
   let text = source.replace(/\r\n/g, '\n')
-  for (const [from, to] of [...WORDS, ...TOKENS]) {
+  for (const [from, to] of WORDS) {
     if (text.split(from).length !== 2) throw new Error(`Expected exactly once in register.tsx: "${from}"`)
     text = text.replace(from, () => to)
   }
